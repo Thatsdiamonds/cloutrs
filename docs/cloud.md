@@ -30,14 +30,35 @@ Semua diisi di *Settings → Secrets and variables → Actions*: nilai rahasia s
    ```
 3. Isi secret `DATABASE_URL`, setel `INGEST_ENABLED` ke `true`, lalu jalankan workflow `ingest` sekali secara manual
    (*Run workflow*).
-4. Periksa log langkah "Satu siklus": semua sumber harus `ok`.
+4. Periksa langkah "Satu siklus": harus hijau dan tanpa anotasi peringatan.
+
+## Bila siklus gagal
+
+`python -m clout run` (sekali jalan) mengakhiri job dengan status merah bila salah satu ini terjadi:
+
+- pengambilan data berhenti karena galat, atau database tidak bisa dihubungi;
+- tidak satu pun model cuaca berhasil diambil;
+- tidak ada payload prakiraan yang terbentuk.
+
+`clout ingest` dan `clout build` memakai aturan yang sama untuk bagiannya masing-masing. Kegagalan sebagian tidak
+membuat job merah: tiap sumber yang bermasalah, termasuk model yang prakiraannya macet, muncul sebagai satu baris
+anotasi `warning` di halaman job dan sebagai status sumber di blok `health`.
+
+Unggahan ke penyimpanan objek tetap berjalan setelah siklus gagal, supaya payload dengan status sumber yang jujur
+ikut terbit; job-nya tetap merah. GitHub memberi tahu lewat surel sesuai setelan notifikasi Actions akun yang terakhir
+mengubah jadwal.
+
+Dengan `--loop` perintah tidak pernah berhenti karena siklus gagal; kegagalannya tercatat di log sebagai `GAGAL`.
 
 ## Batasan yang diketahui
 
 - **BMKG dari alamat IP GitHub belum diuji.** Bila BMKG menolak permintaan dari pusat data di luar negeri, siklus
-  tetap jalan dan BMKG tercatat `error` di blok `health`; pengambilan BMKG lalu perlu dijalankan dari tempat lain.
-- **Jadwal tidak presisi.** GitHub tidak menjamin menit yang tepat dan bisa melewatkan jadwal saat sibuk. Workflow
-  terjadwal di repo publik juga dinonaktifkan otomatis setelah 60 hari tanpa aktivitas repo.
+  tetap jalan dan BMKG tercatat `stale` atau `error` di blok `health`; pengambilan BMKG lalu perlu dijalankan dari tempat lain.
+- **Jadwal tidak presisi.** GitHub tidak menjamin menit yang tepat dan bisa melewatkan jadwal saat sibuk.
+- **Jadwal bisa mati diam-diam.** GitHub menonaktifkan workflow terjadwal di repo publik setelah 60 hari tanpa
+  aktivitas repo. Siklus yang tidak pernah dimulai tidak punya kode keluar, jadi tidak ada job merah. Tandanya hanya
+  `generated_at` payload yang berhenti maju; klien menandainya tertinggal setelah 1,5 jam. Untuk diberi tahu otomatis
+  dibutuhkan pemantau dari luar GitHub yang memeriksa umur itu. Workflow diaktifkan lagi dari tab *Actions*.
 - **Pemakaian database.** Siklus per jam membangunkan database 24 kali sehari; pada paket gratis yang menghitung
   jam komputasi, pemakaiannya perlu dipantau.
 

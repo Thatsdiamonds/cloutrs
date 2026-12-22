@@ -42,16 +42,23 @@ jobs:
       - name: Skema dan seed
         run: python -m clout migrate
 
+      # Keluar dengan kode galat bila pengambilan berhenti, semua model gagal, atau tidak ada prakiraan yang terbentuk.
       - name: Satu siklus
+        id: siklus
         run: python -m clout run
 
+      # Tetap jalan setelah siklus gagal, supaya status sumber yang jujur ikut terbit. Job-nya tetap berakhir merah.
       - name: Unggah payload dan arsip mentah ke R2
-        if: env.R2_BUCKET != '' && env.R2_ENDPOINT != ''
+        if: ${{ !cancelled() && steps.siklus.outcome != 'skipped' && env.R2_BUCKET != '' && env.R2_ENDPOINT != '' }}
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
         run: |
-          aws s3 sync data/payloads "s3://$R2_BUCKET/payloads" --endpoint-url "$R2_ENDPOINT" \
-            --content-type application/json --cache-control "public, max-age=60, stale-while-revalidate=600"
-          aws s3 sync data/raw "s3://$R2_BUCKET/raw" --endpoint-url "$R2_ENDPOINT"
+          if [ -d data/payloads ]; then
+            aws s3 sync data/payloads "s3://$R2_BUCKET/payloads" --endpoint-url "$R2_ENDPOINT" \
+              --content-type application/json --cache-control "public, max-age=60, stale-while-revalidate=600"
+          fi
+          if [ -d data/raw ]; then
+            aws s3 sync data/raw "s3://$R2_BUCKET/raw" --endpoint-url "$R2_ENDPOINT"
+          fi
