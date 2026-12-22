@@ -30,6 +30,7 @@ type N = number | null;
 interface Envelope<K extends string, D> {
   schema_version: 1;
   kind: K;                    // 'locations' | 'map' | 'forecast' | 'compare' | 'scores' | 'history' | 'alerts' | 'insights'
+                              // | 'ai_context' | 'analysis'
   key: string;                // '' untuk payload global, id lokasi untuk payload per lokasi
   generated_at: number;       // kapan cron membuat payload ini
   next_update_at: number;     // kapan pembaruan berikutnya diharapkan
@@ -127,6 +128,7 @@ Basis: `/v1`. Parameter `loc` = id lokasi. Tanpa `loc` → lokasi bawaan.
 | `GET /v1/alerts` | `alerts` | `''` |
 | `GET /v1/insights?loc=&limit=` | `insights` | id lokasi |
 | `GET /v1/ai/context?loc=` | `ai_context` | id lokasi |
+| `GET /v1/analysis?loc=` | `analysis` | id lokasi |
 | `POST /v1/ai/ask` | `ai_answer` | — |
 | `GET /v1/health` | `health` | — |
 
@@ -555,6 +557,491 @@ interface HealthBody {
   };
 }
 ```
+
+### 3.11 `analysis`
+
+Rincian untuk halaman Analisis: angka yang dihitung pipeline tetapi tidak dimuat payload lain. Isinya pelengkap, bukan
+pengganti: deret mentah tiap model tetap di `compare`, skor utama di `scores`, prakiraan gabungan di `forecast`.
+
+```ts
+// Matriks angka [baris][kolom]; urutan barisnya disebut di tiap field.
+type Matrix = N[][];
+
+interface AnalysisData {
+  location_id: string;
+  // urutan baris untuk semua matriks [model][…]
+  model_ids: string[];
+  method: AnalysisMethod;
+  // model cuaca (urut `model_ids`), lalu BMKG bila diambil untuk lokasi ini
+  sources: AnalysisSource[];
+  // paling banyak 8 run terbaru per sumber, terbaru dulu
+  runs: AnalysisRun[];
+  inventory: AnalysisInventory;
+  hourly: AnalysisHourly;
+  blocks_3h: AnalysisBlocks;
+  daily: AnalysisDaily;
+  archive: AnalysisArchive;
+  published: AnalysisPublished;
+  // null bila tidak ada verifikasi, milik sendiri maupun pinjaman; sebabnya di `notes.verification`
+  verification: AnalysisVerification | null;
+  // null bila jangkauan bukan 'observed'; sebabnya di `notes.station`
+  station: AnalysisStation | null;
+  alert_log: AnalysisAlertLog;
+  // kalimat siap tampil; null bila bloknya terisi dan tidak ada yang perlu dijelaskan
+  notes: { verification: string | null; station: string | null };
+}
+
+// Tetapan perhitungan, supaya keterangan di layar tidak menulis angkanya sendiri.
+interface AnalysisMethod {
+  window_days: number;
+  min_train_days: number;
+  rain_block_mm: number;
+  rain_day_mm: number;
+  // jam prakiraan minimal agar angka satu hari penuh dihitung
+  min_hours_day: number;
+  min_reports_day: number;
+  min_reports_block: number;
+  bias_shrink: number;
+  calibration_strength: number;
+  bootstrap_block_days: number;
+  bootstrap_n: number;
+  alpha: number;
+  confidence: {
+    status: ConfidenceStatus;
+    // batas bawah label 'tinggi' dan 'sedang'
+    high: number;
+    mid: number;
+    agreement_weight: number;
+    history_weight: number;
+    spread_zero_c: number;
+    mae_zero_c: number;
+    brier_zero: number;
+    borrowed_factor: number;
+  };
+}
+
+interface AnalysisSource {
+  id: string;
+  label: string;
+  role: 'model' | 'official';
+  provider: string;
+  tier: 'core' | 'complement' | 'none';
+  // jarak kisi model; null untuk BMKG
+  resolution_km: N;
+  in_blend: boolean;
+  stale_after_h: N;
+  drop_after_h: N;
+  // pengambilan gagal berturut-turut sampai payload dibuat
+  consecutive_failures: number;
+}
+
+interface AnalysisRun {
+  source: string;
+  issued_at: number;
+  // true = waktu dijalankannya diperkirakan, bukan dilaporkan penyedia
+  issued_est: boolean;
+  // terakhir kali isi run ini terlihat, bukan pertama kali tersedia
+  fetched_at: number;
+  n_values: number;
+}
+
+interface AnalysisInventory {
+  forecasts: Array<{
+    source: string;
+    lead: Lead;
+    // 'backfill' = arsip penyedia (hanya suhu dan hujan), 'live' = diambil sendiri tiap jam
+    origin: 'live' | 'backfill';
+    rows: number;
+    from: number;
+    to: number;
+    // jumlah baris yang terisi per variabel
+    filled: Record<'t' | 'rh' | 'precip' | 'ws' | 'wd' | 'tcc' | 'rain', number>;
+  }>;
+  // null bila jangkauan bukan 'observed'
+  observations: {
+    station: string;
+    rows: number;
+    from: number;
+    to: number;
+    filled: Record<'t' | 'rh' | 'ws' | 'wd' | 'wx', number>;
+  } | null;
+}
+
+// Statistik antarmodel per jam, tanpa bobot dan tanpa koreksi bias; hanya model yang ikut gabungan.
+interface HourlyStat {
+  n: number[];
+  // min, max, median, dan sd null bila kurang dari 2 model
+  min: N[];
+  max: N[];
+  median: N[];
+  mean: N[];
+  sd: N[];
+}
+type HourlyStatKey = 't' | 'rh' | 'precip' | 'ws' | 'tcc' | 'dew' | 'heat';
+
+interface AnalysisHourly {
+  // per jam, 24 jam lalu sampai 72 jam ke depan
+  times: number[];
+  now_index: number;
+  // parameter gabungan yang dipakai jam itu: 1 = 'd1', 2 = 'd2'; null = tidak ada data
+  param_lead: (1 | 2 | null)[];
+  stats: Record<HourlyStatKey, HourlyStat>;
+  // [model][jam] suhu setelah koreksi bias; null bila koreksi tidak dipakai di lokasi ini
+  t_corrected: Matrix | null;
+  // [model][jam] titik embun, °C
+  dew: Matrix;
+  // [model][jam] indeks panas, °C
+  heat: Matrix;
+  wind: {
+    // komponen rata-rata antarmodel, km/jam: u positif bertiup ke timur, v positif ke utara
+    u: N[];
+    v: N[];
+    // laju dan arah asal vektor rata-rata itu; `dir` null bila lajunya nol
+    speed: N[];
+    dir: N[];
+    // kesepakatan arah antarmodel: 1 = searah, 0 = saling meniadakan
+    dir_agreement: N[];
+    // semua model × jam yang belum lewat
+    rose: WindRose;
+  };
+}
+
+interface WindRose {
+  from: number;
+  to: number;
+  // arah tengah tiap sektor, derajat: 0, 30, … 330
+  sectors: number[];
+  // batas bawah tiap kelas kecepatan, km/jam (Beaufort 1–6); di bawah yang pertama = teduh
+  edges_kmh: number[];
+  // [kelas][sektor] jumlah laporan atau model-jam
+  counts: number[][];
+  calm: number;
+  // ada kecepatan tetapi arahnya berubah-ubah atau tidak dilaporkan
+  variable: number;
+  n: number;
+}
+
+interface AnalysisBlocks {
+  // awal blok, dari blok yang sedang berjalan
+  times: number[];
+  // model yang memprakirakan hujan ≥ `method.rain_block_mm`, dan yang punya prakiraan lengkap
+  votes_yes: number[];
+  votes_n: number[];
+  // porsi suara berbobot sebelum kalibrasi
+  raw: N[];
+  // sesudah kalibrasi; angka yang sama dengan `forecast.blocks_3h.rain_prob`
+  rain_prob: N[];
+  // porsi hujan stasiun pada jam blok itu dalam jendela latih; null bila tanpa verifikasi
+  climatology: N[] | null;
+  param_lead: (1 | 2 | null)[];
+}
+
+// Angka SEHARI PENUH, juga untuk hari ini (berbeda dari `forecast.daily`, yang hanya memuat sisa hari).
+interface AnalysisDaily {
+  dates: string[];
+  // [model][hari] jumlah jam yang punya suhu
+  hours: number[][];
+  t_min: Matrix;
+  t_max: Matrix;
+  precip: Matrix;
+  ws_mean: Matrix;
+  ws_max: Matrix;
+  rh_mean: Matrix;
+  tcc_mean: Matrix;
+  dew_mean: Matrix;
+  heat_max: Matrix;
+  blend: {
+    t_min: N[];
+    t_max: N[];
+    precip: N[];
+    rain_prob: N[];
+    votes_yes: number[];
+    votes_n: number[];
+    // null bila jangkauan 'none'
+    confidence: N[];
+  };
+}
+
+interface AnalysisArchive {
+  // paling banyak 90 hari terakhir, lalu hari ini dan dua hari berikutnya
+  dates: string[];
+  // urut 'd0', 'd1', 'd2'
+  leads: Array<{ lead: Lead; t_min: Matrix; t_max: Matrix; precip: Matrix }>;
+  // seberapa jauh tiap model mengubah prakiraannya sendiri, dalam `method.window_days` hari terakhir
+  change: Array<{
+    from: Lead;
+    to: Lead;
+    // per model: rata-rata |selisih suhu per jam|, °C
+    t_abs: N[];
+    n_hours: number[];
+    // per model: hari yang tebakan hujan/tidaknya berbalik
+    rain_flips: number[];
+    n_days: number[];
+  }>;
+}
+
+// Angka Gabungan Clout seperti yang benar-benar terbit, menurut jarak prakiraannya.
+interface AnalysisPublished {
+  leads: Lead[];
+  // [lead][jam], sejajar `hourly.times`
+  hourly: { t: Matrix; precip: Matrix; rain_prob: Matrix };
+  daily: Array<{ date: string; lead: Lead; t_min: N; t_max: N; precip: N; rain_prob: N }>;
+}
+
+interface AnalysisVerification {
+  basis: 'verified' | 'borrowed';
+  // tempat semua angka di blok ini diukur; `distance_km` = jarak stasiun ke lokasi yang diminta
+  measured_at: { location_id: string; location_name: string; icao: string; station_name: string; distance_km: number };
+  // false = koreksi bias di bawah tidak dipakai di lokasi ini (parameter pinjaman, atau belum disetel)
+  bias_applied: boolean;
+  // urut 'd0', 'd1', 'd2'; dari `method.window_days` hari terakhir
+  leads: VerificationLead[];
+  // 'd1' dan 'd2'; semua hari uji di luar sampel. Kosong selama hari latihnya belum cukup
+  evaluation: Evaluation[];
+  reliability: Reliability[];
+  // korelasi galat suhu antarmodel [model][model], 'd1', setelah galat rata-rata tiap jam dibuang;
+  // model yang datanya kurang dari 80% kasus tidak ikut: baris dan kolomnya null
+  error_corr: { n_hours: number; r: Matrix } | null;
+}
+
+interface VerificationLead {
+  lead: Lead;
+  // false untuk 'd0': dihitung tetapi tidak dipakai prakiraan mana pun
+  in_use: boolean;
+  // false = hari latih belum cukup, bobotnya rata
+  tuned: boolean;
+  window_from: string;
+  window_to: string;
+  n_days: number;
+  // `model_ids` lalu 'bmkg'; urutan `weights.rain_block` dan `weights.rain_daily`
+  voter_ids: string[];
+  weights: { t: N[]; rain_block: N[]; rain_daily: N[] };
+  // per model: MAE suhu setelah koreksi bias, di dalam jendela latih (dasar bobot suhu)
+  t_mae_fit: N[];
+  // rekam jejak gabungan di dalam jendela latih (masukan rumus keyakinan)
+  blend_fit: { t_mae: N; brier_block: N; brier_daily: N };
+  // porsi blok dan hari dengan hujan tercatat dalam jendela; `by_block` urut 00, 03, … 21
+  rain_rate: { block: N; daily: N; by_block: N[] };
+  // [model][24] bias suhu yang dipakai (prakiraan − stasiun, disusutkan); kolom k = pukul (k+1).00 WIB
+  bias: Matrix;
+  bias_n: number[][];
+  // null bila belum disetel
+  calibration: { block: CalibrationBin[]; daily: CalibrationBin[] } | null;
+  scores: ScoreDetail[];
+}
+
+interface CalibrationBin {
+  // batas porsi suara, 0..1
+  lo: number;
+  hi: number;
+  n: number;
+  // porsi kasus dengan hujan tercatat; null bila n = 0
+  observed: N;
+  // titik kurva yang dipakai: porsi suara → peluang
+  x: number;
+  y: number;
+}
+
+// Pelengkap baris `scores` dengan `id` dan lead yang sama.
+interface ScoreDetail {
+  id: string;
+  n_hours: number;
+  t_rmse: N;
+  // persentil 5, 25, 50, 75, 95 dari galat suhu (prakiraan − stasiun), °C
+  t_err_q: [number, number, number, number, number] | null;
+  daily: Contingency;
+  block: Contingency;
+  // 1 − Brier / Brier klimatologi
+  bss_daily: N;
+  bss_block: N;
+}
+
+// Sumber berupa peluang dihitung "hujan" bila ≥ 50%.
+interface Contingency {
+  n: number;
+  hits: number;
+  misses: number;
+  false_alarms: number;
+  correct_negatives: number;
+  // (kena + alarm palsu) / (kena + terlewat); 1 = sesering kejadiannya
+  freq_bias: N;
+  // skor ancaman adil (Gilbert); 0 = setara tebakan acak
+  ets: N;
+}
+
+type EvaluationMetric = 't_mae' | 'rain_brier_3h' | 'rain_brier_daily';
+type EvaluationVerdict = 'better' | 'unproven' | 'worse' | 'too_few';
+
+interface Evaluation {
+  lead: Lead;
+  n_test: number;
+  from: string;
+  to: string;
+  rain_days: number;
+  obs_days: number;
+  // selisih = Gabungan Clout − pembanding; negatif = Gabungan Clout lebih baik
+  tests: Array<{
+    metric: EvaluationMetric;
+    against: 'single' | 'ens_mean' | 'climatology';
+    id: string;
+    diff: N;
+    lo: N;
+    hi: N;
+    p: N;
+    n_days: number;
+    verdict: EvaluationVerdict;
+  }>;
+  // model yang datanya terlalu bolong untuk ikut dibandingkan
+  left_out: Record<EvaluationMetric, string[]>;
+  // 'blend', 'ens_mean', 'climatology', lalu `model_ids`; urutan baris semua matriks [sumber][…] di bawah
+  ids: string[];
+  // galat suhu; kolom k = pukul (k+1).00 WIB
+  by_hour: { mae: Matrix; bias: Matrix; n: number[][] };
+  // hujan per blok 3 jam, urut 00, 03, … 21; `n` = kasus yang sama untuk ketiga Brier
+  by_block: { n: number[]; observed: N[]; mean_prob: N[]; brier: { blend: N[]; ens_mean: N[]; climatology: N[] } };
+  // paling banyak 90 hari uji terakhir
+  by_day: {
+    dates: string[];
+    // jam dengan suhu Gabungan Clout dan stasiun
+    n_hours: number[];
+    t_mae: Matrix;
+    rain_obs: Bit[];
+    rain_prob: { blend: N[]; ens_mean: N[]; climatology: N[] };
+    // [model][hari] 1 = model memprakirakan ≥ `method.rain_day_mm`
+    rain_model: Bit[][];
+  };
+  // skor bergulir `method.window_days` hari yang berakhir pada tiap tanggal, paling banyak 90 tanggal terakhir
+  rolling: { dates: string[]; n_days: number[]; t_mae: Matrix; brier_daily: Matrix; brier_3h: Matrix };
+}
+
+interface Reliability {
+  // 'here' = stasiun `measured_at`; 'all' = semua lokasi teramati digabung
+  scope: 'here' | 'all';
+  kind: 'daily' | 'block';
+  leads: Lead[];
+  n_stations: number;
+  from: string;
+  to: string;
+  bins: Array<{
+    // batas kelompok dalam persen bulat, keduanya termasuk
+    lo: number;
+    hi: number;
+    n: number;
+    mean_prob: N;
+    observed: N;
+    // selang 95%; null bila kasusnya kurang atau kejadiannya 0% / 100%
+    ci_lo: N;
+    ci_hi: N;
+  }>;
+}
+
+interface AnalysisStation {
+  icao: string;
+  name: string;
+  from: number;
+  to: number;
+  n_reports: number;
+  n_days: number;
+  // 24 kolom; kolom h = laporan pukul h.00 sampai h.59 WIB
+  by_hour: {
+    n_reports: number[];
+    n_days: number[];
+    t_mean: N[];
+    t_min: N[];
+    t_max: N[];
+    rh_mean: N[];
+    ws_mean: N[];
+    // hari dengan sedikitnya satu laporan hujan / guntur pada jam itu
+    rain_days: number[];
+    thunder_days: number[];
+  };
+  by_month: Array<{ month: string; n_days: number; rain_days: number; thunder_days: number; t_mean: N; t_min: N; t_max: N }>;
+  // paling banyak 90 hari terakhir; angka cuaca null bila laporannya kurang dari `method.min_reports_day`
+  days: {
+    dates: string[];
+    n_reports: number[];
+    t_min: N[];
+    t_max: N[];
+    rh_mean: N[];
+    ws_max: N[];
+    rain_reports: (number | null)[];
+    thunder_reports: (number | null)[];
+  };
+  rose: WindRose;
+  // kode cuaca mentah METAR, tersering dulu; laporan tanpa kode tidak termasuk
+  codes: Array<{ code: string; n: number; rain: 0 | 1 }>;
+  // laporan 48 jam terakhir
+  recent: { times: number[]; t: N[]; rh: N[]; dew: N[]; heat: N[]; ws: N[]; wd: N[]; wx: (string | null)[]; rain: Bit[] };
+}
+
+interface AnalysisAlertLog {
+  // peringatan pertama yang tersimpan; null bila belum ada satu pun
+  since: number | null;
+  // peringatan 30 hari terakhir yang poligonnya mencakup lokasi ini, terbaru dulu
+  items: Array<{
+    id: string;
+    event: string;
+    headline: string;
+    severity: string | null;
+    urgency: string | null;
+    certainty: string | null;
+    sent: number | null;
+    onset: number | null;
+    expires: number | null;
+    // masih berlaku saat payload dibuat
+    active: boolean;
+  }>;
+  // peringatan dalam periode yang sama tanpa poligon, jadi tidak bisa dicocokkan dengan lokasi
+  unmapped: number;
+}
+```
+
+**Status verifikasi.** Hanya suhu dan hujan yang dicocokkan dengan stasiun. Kelembapan, angin, tutupan awan, serta
+turunannya (`dew`, `heat`, `wind`, dan statistiknya) belum pernah diverifikasi dan harus ditandai "belum diverifikasi" di
+layar. Label keyakinan tetap eksperimental (`method.confidence.status`).
+
+**Bila kosong.**
+
+| Bagian | `null` atau kosong bila | Yang ditampilkan |
+|---|---|---|
+| `verification` | jangkauan 'none', atau stasiunnya belum punya data yang bisa dicocokkan | `notes.verification` |
+| `verification.evaluation`, `reliability` | hari ujinya belum ada; `reliability` menunggu 'd1' dan 'd2' | "hari uji belum cukup" |
+| `verification.leads[].calibration` | parameter belum disetel (`tuned: false`) | bobot rata, tanpa kalibrasi |
+| `hourly.t_corrected` | koreksi bias tidak dipakai (`bias_applied: false` atau tanpa verifikasi) | sebabnya |
+| `blocks_3h.climatology` | tanpa verifikasi | tidak digambar |
+| `station`, `inventory.observations` | jangkauan bukan 'observed'. Pengamatan stasiun jauh tidak dipinjamkan | `notes.station` |
+| `daily`, `archive` | jam prakiraan hari itu kurang dari `method.min_hours_day` (`daily.t_min`/`t_max`: kurang dari 12) | "–" |
+| `daily.blend.confidence` | jangkauan 'none' | tidak ada label |
+| `daily.blend.precip`, `rain_prob`, `confidence` | kurang dari 2 model punya prakiraan lengkap hari itu | "–" |
+
+Bila `verification.basis` = 'borrowed', semua angkanya diukur di `measured_at`, bukan di lokasi yang diminta. Layar wajib
+menyebut nama stasiunnya di dekat angka. `notes.verification` terisi pada basis ini, `verification` tetap ada.
+
+**Arti dan batas angka.**
+- `hourly.stats` menghitung nilai mentah tanpa bobot, jadi `mean` suhu berbeda dari `forecast.hourly.t` dan `sd` berbeda
+  dari `forecast.hourly.t_spread` (berbobot, sesudah koreksi bias). `sd` = simpangan baku populasi.
+- `dew` memakai rumus Magnus (17,625; 243,04 °C). `heat` memakai regresi Rothfusz dari NWS beserta koreksinya, dan rumus
+  sederhana Steadman di bawah 80 °F. Keduanya dihitung per model dari suhu dan kelembapan model itu sendiri. Tidak ada
+  kelas bahaya: ambangnya belum diuji untuk lokasi ini.
+- `WindRose` memakai 12 sektor karena METAR melaporkan arah per 10°; 16 sektor akan terisi tidak merata. Mawar stasiun
+  hanya memakai laporan rutin (menit 00 dan 30), supaya laporan khusus saat cuaca buruk tidak dihitung ganda.
+- `blocks_3h.raw` → `rain_prob` memperlihatkan pengaruh kalibrasi. Tanpa kalibrasi keduanya sama, kecuali peluang selalu
+  dibatasi 0,02–0,98.
+- `published.*.rain_prob` null untuk angka yang terbit sebelum 23 Des 2026 00.00 UTC: saat itu guntur tanpa hujan masih
+  dihitung hujan, jadi tidak bisa dibandingkan dengan yang sekarang. Angka harian tidak menyimpan waktu terbit, jadi
+  batasnya memakai tanggal dikurangi jarak prakiraan.
+- `archive.leads` 'd0' berasal dari run terakhir di hari yang sama. Hanya run terakhir per jarak prakiraan yang disimpan,
+  sehingga `change` membandingkan jarak, bukan run demi run.
+- `evaluation.tests` berisi banyak uji sekaligus tanpa koreksi uji berganda: satu "better" yang berdiri sendiri bukan
+  bukti kuat. `p` = 0 ditampilkan "< 0,001".
+- `evaluation` memakai semua hari uji, sedangkan `leads[].scores` hanya jendela latih. Angkanya boleh berbeda.
+- `by_hour.rain_days` dan `by_month` adalah pola selama stasiun direkam (`from`–`to`), bukan normal iklim 30 tahun.
+- Jumlah hujan (mm) stasiun tidak pernah dikirim: stasiun di wilayah ini tidak melaporkannya.
+
+**Ukuran.** ± 50–140 kB per lokasi (± 10–30 kB terkompresi). Deret yang tumbuh dibatasi 90 hari.
+
+**Kegagalan.** Pembuatannya terpisah: bila gagal, payload lain tetap terbit dan payload `analysis` yang lama tetap
+disajikan. Frontend membaca umurnya dari `generated_at`, dan harus siap menerima 404 atau 503 `not_ready`.
 
 ## 4. Sumber yang wajib dicantumkan
 `attribution` di envelope selalu berisi BMKG (wajib menurut ketentuan BMKG), Open-Meteo, dan Iowa Environmental

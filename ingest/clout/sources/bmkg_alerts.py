@@ -116,6 +116,15 @@ def read_header(raw: str | None) -> Header:
         return Header("")
 
 
+def read_certainty(raw: str | None) -> str | None:
+    """Tingkat kepastian (CAP `certainty`) dari CAP yang tersimpan; None bila tidak ada atau tidak terbaca."""
+    try:
+        value = _root(raw or "").findtext(f"{_CAP}info/{_CAP}certainty")
+    except FetchError:
+        return None
+    return (value or "").strip() or None
+
+
 def _refers_to(ref: tuple[str, datetime | None], alert: Header) -> bool:
     """Identifier BMKG memuat jam berkas dibuka (…2026.12.22.15.33.008 menjadi …16.33.008), jadi tidak tetap.
 

@@ -9,7 +9,7 @@ from datetime import UTC, date, datetime, timedelta
 import numpy as np
 import psycopg
 
-from clout import blending, freshness, text
+from clout import analysis, blending, freshness, text
 from clout import blendmath as bm
 from clout.backtest import history_days
 from clout.blending import Blend, DayOutlook, Params, confidence_label
@@ -873,6 +873,35 @@ def _warn_config(settings: Settings, plans: dict[str, Plan]) -> None:
                         loc.code, loc.weights_from, plan.coverage, plan.donor or "-")
 
 
+def _analysis_notes(loc: Location, settings: Settings, plan: Plan, scores: dict) -> dict:
+    """Sebab bagian verifikasi atau stasiun kosong, atau bahwa skornya diukur di tempat lain."""
+    return {"verification": None if scores["basis"] == "verified" else scores["notes"][0],
+            "station": None if plan.coverage == OBSERVED else _no_history_note(loc, plan, settings)}
+
+
+def _build_analysis(conn: psycopg.Connection, settings: Settings, ready: list[analysis.Ready], verifs: dict[str, dict[int, Verif]],
+                    plans: dict[str, Plan], model_ids: dict[str, int], dropped: frozenset[str], health: dict, now: datetime,
+                    result: dict) -> None:
+    """Terbitkan rincian halaman Analisis. Dijalankan paling akhir: kegagalannya hanya dicatat, prakiraan sudah tersimpan."""
+    try:
+        shared = analysis.load_shared(conn, plans, verifs, dropped, now)
+    except Exception as exc:
+        conn.rollback()
+        result["errors"]["analisis"] = f"{type(exc).__name__}: {exc}"
+        log.exception("bahan analisis gagal dimuat")
+        return
+    for r in ready:
+        try:
+            data = analysis.analysis_data(conn, settings, r, shared, model_ids, now)
+            write_payload(conn, settings.data_dir, envelope("analysis", r.loc.code, data, health, now))
+            conn.commit()
+            result["payloads"] += 1
+        except Exception as exc:
+            conn.rollback()
+            result["errors"][f"analisis:{r.loc.code}"] = f"{type(exc).__name__}: {exc}"
+            log.exception("analisis %s gagal", r.loc.code)
+
+
 def build(conn: psycopg.Connection, settings: Settings, now: datetime | None = None) -> dict:
     """Hitung ulang semuanya dari data di DB dan terbitkan payload. Lokasi yang gagal tidak menghentikan yang lain."""
     now = now or datetime.now(UTC)
@@ -911,6 +940,7 @@ def build(conn: psycopg.Connection, settings: Settings, now: datetime | None = N
     health = build_health(conn, now, has_data, {**labels, **{f"metar:{s.icao}": s.status_label for s in settings.stations}}, models)
 
     points, map_times, map_now = [], [], 0
+    ready: list[analysis.Ready] = []
     for loc in settings.locations:
         try:
             lid = ids.location[loc.code]
@@ -938,6 +968,8 @@ def build(conn: psycopg.Connection, settings: Settings, now: datetime | None = N
                 result["payloads"] += 1
             conn.commit()
             result["forecasts"] += bool(forecast["hourly"]["times"])
+            ready.append(analysis.Ready(loc, lid, plan, scores["basis"], verif, verifs.get(loc.code), live, _only_used(live.grid, models.dropped),
+                                        p1, p2, _analysis_notes(loc, settings, plan, scores)))
 
             times = live.grid.times.ravel()
             idx = np.flatnonzero((times >= live.hour_ts) & (times <= live.hour_ts + HORIZON_H * 3600))
@@ -966,6 +998,7 @@ def build(conn: psycopg.Connection, settings: Settings, now: datetime | None = N
         conn.rollback()
         result["errors"]["global"] = f"{type(exc).__name__}: {exc}"
         log.exception("payload global gagal")
+    _build_analysis(conn, settings, ready, verifs, plans, model_ids, models.dropped, health, now, result)
     result["health"] = health["state"]
     return result
 

@@ -1,10 +1,12 @@
 """Satu siklus build() utuh di atas koneksi tiruan: hasil pemeriksaan umur harus benar-benar sampai ke semua payload."""
+import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
 import pytest
-from clout import cli, pipeline, store
+from clout import analysis, cli, pipeline, store
 from clout.config import WIB, Location, Settings, Source, Station
 from clout.db import Ids
 
@@ -27,8 +29,8 @@ IDS = {s.code: i for i, s in enumerate(SOURCES, 1)}
 class FakeDb:
     """Menjawab kueri build() dari data buatan dan mencatat semua kueri. `filled=False` = database kosong."""
 
-    def __init__(self, filled: bool = True, ages: dict[str, float] | None = None):
-        self.filled, self.ages, self.queries, self.rows = filled, ages or {}, [], []
+    def __init__(self, filled: bool = True, ages: dict[str, float] | None = None, now: datetime = NOW):
+        self.filled, self.ages, self.now, self.queries, self.rows = filled, ages or {}, now, [], []
 
     def cursor(self):
         return self
@@ -65,25 +67,36 @@ class FakeDb:
         if "FROM sources" in sql:
             return list(IDS.items())
         if "FROM locations" in sql:
-            return [("semarang", 1)]
+            return [("semarang", 1), ("pati", 2), ("rembang", 3)]
         if "EXISTS" in sql:
             return [(self.filled,)]
         if "min(valid_at)" in sql:
-            return [(NOW - 40 * 24 * H if self.filled else None,)]
+            return [(self.now - 40 * 24 * H if self.filled else None,)]
         if not self.filled:
             return []
+        if "PARTITION BY r.source_id" in sql:
+            return [(c, self.now - 9 * H, False, self.now, 96) for c in CODES]
+        if "GROUP BY 1, 2, 3, 4" in sql:
+            return [(1, "a", 1, True, 48, self.now - 48 * H, self.now, 48, 0, 48, 0, 0, 0, 0)]
+        if "FROM observations GROUP BY station" in sql:
+            return [("WAHS", 960, self.now - 960 * H, self.now, 960, 960, 960, 960, 80)]
+        if "SELECT source_key, consecutive_failures" in sql:
+            return [("a", 0), ("b", 2)]
+        if "rh, ws, wd, rain, raw_wx FROM observations" in sql:
+            return [(at, 28.0 + self.wave(at), 80.0, 9.3, 300.0, int(self.wet(at)), "-RA" if self.wet(at) else None)
+                    for at in (self.now.replace(minute=0) - k * H for k in range(960, -1, -1))]
         if "FROM forecast_runs" in sql:
-            return [(c, NOW - self.ages.get(c, 9) * H, False) for c in CODES]
+            return [(c, self.now - self.ages.get(c, 9) * H, False) for c in CODES]
         if "FROM source_status" in sql:
             return [("bmkg_alerts", "Peringatan dini BMKG", "official", NOW, NOW, None, 0),
                     *((c, f"Model {c.upper()}", "model", NOW, NOW, None, 0) for c in CODES)]
         if "SELECT DISTINCT ON (source_id, valid_at)" in sql or "AND lead_bucket = %s ORDER BY source_id" in sql:
-            first, last = args[2], min(args[3], NOW.replace(minute=0) + 62 * H)
+            first, last = args[2], min(args[3], self.now.replace(minute=0) + 62 * H)
             hours = int((last - first) / H)
             return [(IDS[c], at, 28.0 + self.wave(at) + 0.3 * (i + 1), 2.0 if i < 3 and self.wet(at) else 0.0, 80.0, 5.0, 300.0, 50.0, 0)
                     for i, c in enumerate(CODES) for at in (first + (k + 1) * H for k in range(hours))]
         if "observed_at, t, rain, raw_wx FROM observations" in sql:
-            hours = int((min(args[2], NOW) - args[1]) / H)
+            hours = int((min(args[2], self.now) - args[1]) / H)
             return [(at, 28.0 + self.wave(at), int(self.wet(at)), "-RA" if self.wet(at) else None) for at in (args[1] + k * H for k in range(hours))]
         return []
 
@@ -101,14 +114,14 @@ class FakeDb:
 def built(monkeypatch):
     def run(db: FakeDb, settings: Settings = SETTINGS):
         payloads = {}
-        monkeypatch.setattr(pipeline, "write_payload", lambda conn, data_dir, env: payloads.__setitem__(env["kind"], env))
-        return pipeline.build(db, settings, NOW), payloads
+        monkeypatch.setattr(pipeline, "write_payload", lambda conn, data_dir, env: payloads.__setitem__(env["kind"] if env["key"] in ("", "semarang") else f"{env['kind']}:{env['key']}", env))
+        return pipeline.build(db, settings, db.now), payloads
     return run
 
 
 def test_all_fresh_models_share_the_blend(built):
     result, payloads = built(FakeDb())
-    assert result["errors"] == {} and result["forecasts"] == 1 and result["payloads"] == 9 == len(payloads)
+    assert result["errors"] == {} and result["forecasts"] == 1 and result["payloads"] == 10 == len(payloads)
     assert payloads["forecast"]["health"]["state"] == "ok"
     assert set(payloads["forecast"]["data"]["weights"]["t"]) == set(CODES) and payloads["forecast"]["data"]["weights"]["basis"] == "verified"
     assert payloads["forecast"]["data"]["summary"]["text"].startswith("Sisa hari ini di Semarang")
@@ -148,7 +161,7 @@ def test_live_values_never_reach_beyond_the_verified_lead(built):
 def test_alert_queries_read_cancellations_and_alerts_without_an_end(built):
     db = FakeDb()
     built(db)
-    (_, header_args), (sql, args) = [q for q in db.queries if "FROM alerts" in q[0]]
+    (_, header_args), (sql, args), *_ = [q for q in db.queries if "FROM alerts" in q[0]]
     assert header_args == (NOW - 7 * 24 * H, "%references>%")
     assert "(expires IS NULL AND fetched_at > %s) OR expires > %s" in sql and args == (NOW - 7 * 24 * H, NOW)
 
@@ -166,3 +179,137 @@ def test_last_run_is_the_one_fetched_most_recently():
     assert (issued, estimated, values) == (NOW - 9 * H, True, {NOW: (28.0, 80.0, 0.0, 5.0, 300.0, 50.0)})
     (runs, _), (stored, args) = db.queries
     assert "ORDER BY fetched_at DESC LIMIT 1" in runs and "run_id = %s" in stored and args == (1, 1, NOW, 7)
+
+
+# --------------------------------------------------------------------------- payload analysis
+
+THREE = replace(SETTINGS, locations=(*SETTINGS.locations, Location("pati", "Pati", "Jawa Tengah", -6.7559, 111.0380),
+                                     Location("rembang", "Rembang", "Jawa Tengah", -6.7083, 111.3417, adm4="33.17.10.1001")))
+
+
+def _sizes_match(a: dict) -> None:
+    """Semua matriks dan deret sejajar dengan sumbunya."""
+    n, m = len(a["hourly"]["times"]), len(a["model_ids"])
+    assert len(a["hourly"]["param_lead"]) == n and all(len(col) == n for s in a["hourly"]["stats"].values() for col in s.values())
+    for matrix in (a["hourly"]["dew"], a["hourly"]["heat"], *([a["hourly"]["t_corrected"]] if a["hourly"]["t_corrected"] else [])):
+        assert len(matrix) == m and all(len(row) == n for row in matrix)
+    assert all(len(row) == len(a["daily"]["dates"]) for k in ("hours", "t_min", "precip", "heat_max") for row in a["daily"][k])
+    assert all(len(col) == len(a["daily"]["dates"]) for col in a["daily"]["blend"].values())
+    assert all(len(row) == len(a["archive"]["dates"]) for lead in a["archive"]["leads"] for k in ("t_min", "t_max", "precip") for row in lead[k])
+
+
+def test_analysis_agrees_with_the_forecast_and_the_scores(built):
+    result, payloads = built(FakeDb())
+    assert result["errors"] == {}
+    a, forecast = payloads["analysis"]["data"], payloads["forecast"]["data"]
+    json.dumps(a, allow_nan=False)
+    _sizes_match(a)
+    assert a["hourly"]["times"] == payloads["compare"]["data"]["times"] and a["hourly"]["now_index"] == payloads["compare"]["data"]["now_index"]
+    shared = set(a["blocks_3h"]["times"])
+    assert shared and dict(zip(a["blocks_3h"]["times"], a["blocks_3h"]["rain_prob"])) == {
+        t: p for t, p in zip(forecast["blocks_3h"]["times"], forecast["blocks_3h"]["rain_prob"]) if t in shared}
+    # model a, b, c, d = gelombang + 0,3; 0,6; 0,9; 1,2 dan kelembapan 80%
+    now = a["hourly"]["now_index"]
+    st = {k: v[now] for k, v in a["hourly"]["stats"]["t"].items()}
+    assert st["n"] == 4 and st["max"] - st["min"] == pytest.approx(0.9, abs=0.11) and st["sd"] == pytest.approx(0.34, abs=0.005)
+    assert a["hourly"]["t_corrected"] is not None and a["verification"]["bias_applied"] is True
+    v = a["verification"]
+    assert v["basis"] == "verified" and [x["lead"] for x in v["leads"]] == ["d0", "d1", "d2"] and [x["lead"] for x in v["evaluation"]] == ["d1", "d2"]
+    d1 = v["leads"][1]
+    assert d1["bias"][3][0] == pytest.approx(1.2 * 30 / 35, abs=0.01) and d1["bias_n"][3][0] == 30, "bias 1,2 °C disusutkan 30/(30+5)"
+    rows = {r["id"]: r for r in payloads["scores"]["data"]["buckets"][1]["rows"]}
+    for score in d1["scores"]:
+        row = rows[score["id"]]
+        assert (score["n_hours"], score["daily"]["n"], score["block"]["n"]) == (row["n_hours"], row["n_days"], row["n_blocks"])
+    by_id = {s["id"]: s for s in d1["scores"]}
+    assert by_id["d"]["t_rmse"] == 1.2 and by_id["d"]["t_err_q"] == [1.2] * 5
+    # model d tidak pernah memprakirakan hujan; 15 dari 30 hari genap turun hujan
+    assert (by_id["d"]["daily"]["hits"], by_id["d"]["daily"]["misses"], by_id["d"]["daily"]["correct_negatives"]) == (0, 15, 15)
+    assert (by_id["a"]["daily"]["hits"], by_id["a"]["daily"]["false_alarms"], by_id["a"]["bss_daily"]) == (15, 0, 1.0)
+    ev = v["evaluation"][0]
+    assert len(ev["ids"]) == 7 == len(ev["by_hour"]["mae"]) == len(ev["rolling"]["t_mae"]) and len(ev["tests"]) == 9
+    assert ev["by_hour"]["mae"][ev["ids"].index("c")] == [0.9] * 24 == ev["by_hour"]["bias"][ev["ids"].index("c")]
+    assert ev["by_hour"]["n"][0][:23] == [ev["n_test"]] * 23 and len(ev["by_day"]["dates"]) == ev["n_test"]
+    assert len(ev["rolling"]["dates"]) == max(0, ev["n_test"] - 29) and set(ev["rolling"]["n_days"]) <= {30}
+    assert {(r["scope"], r["kind"], r["n_stations"]) for r in v["reliability"]} == {
+        ("here", "daily", 1), ("here", "block", 1), ("all", "daily", 1), ("all", "block", 1)}
+    assert a["station"]["icao"] == "WAHS" and a["inventory"]["observations"]["rows"] == 960 and a["notes"] == {"verification": None, "station": None}
+    assert {s["id"]: s["consecutive_failures"] for s in a["sources"]} == {"a": 0, "b": 2, "c": 0, "d": 0}, "tanpa adm4 tidak ada BMKG"
+    assert a["runs"][0]["n_values"] == 96 and a["inventory"]["forecasts"][0]["filled"]["rh"] == 0
+
+
+def test_analysis_of_borrowed_and_unverified_locations(built):
+    result, payloads = built(FakeDb(), THREE)
+    assert result["errors"] == {}
+    home, pati, rembang = (payloads[k]["data"] for k in ("analysis", "analysis:pati", "analysis:rembang"))
+    v = pati["verification"]
+    assert v["basis"] == "borrowed" and v["bias_applied"] is False and pati["hourly"]["t_corrected"] is None and pati["station"] is None
+    assert v["measured_at"] == {"location_id": "semarang", "location_name": "Semarang", "icao": "WAHS", "station_name": "Ahmad Yani, Semarang",
+                                "distance_km": pytest.approx(77.1, abs=0.2)}
+    assert v["leads"] == home["verification"]["leads"] and v["evaluation"] == home["verification"]["evaluation"]
+    assert "belum pernah diukur" in pati["notes"]["verification"] and pati["notes"]["station"] and pati["blocks_3h"]["climatology"] is not None
+    assert rembang["verification"] is rembang["station"] is rembang["hourly"]["t_corrected"] is rembang["blocks_3h"]["climatology"] is None
+    assert rembang["inventory"]["observations"] is None and set(rembang["daily"]["blend"]["confidence"]) == {None}
+    assert "111 km" in rembang["notes"]["verification"] and rembang["sources"][-1]["id"] == "bmkg"
+    # bobot rata: peluang terbit = porsi suara, hanya dibatasi 0,02–0,98
+    assert rembang["blocks_3h"]["rain_prob"] == [min(max(x, 0.02), 0.98) for x in rembang["blocks_3h"]["raw"]]
+    for a in (pati, rembang):
+        _sizes_match(a)
+        json.dumps(a, allow_nan=False)
+
+
+@pytest.mark.parametrize("now", [datetime(2026, 12, 22, 16, 59, tzinfo=UTC), datetime(2026, 12, 22, 17, 0, tzinfo=UTC)])
+def test_analysis_across_local_midnight(built, now):
+    result, payloads = built(FakeDb(now=now))
+    a = payloads["analysis"]["data"]
+    assert result["errors"] == {}
+    _sizes_match(a)
+    today = now.astimezone(WIB).date()
+    assert a["daily"]["dates"][0] == today.isoformat() and a["hourly"]["times"][a["hourly"]["now_index"]] == int(datetime(2026, 12, 22, 17, tzinfo=UTC).timestamp())
+    assert a["archive"]["dates"][-3] == today.isoformat() and a["verification"]["leads"][1]["window_to"] == (today - timedelta(days=1)).isoformat()
+    assert a["hourly"]["times"][0] == int(now.replace(minute=0).timestamp()) - 86400 and a["blocks_3h"]["times"][0] <= now.timestamp()
+
+
+def test_analysis_leaves_out_a_model_that_is_too_old(built):
+    a = built(FakeDb(ages={"b": 50}))[1]["analysis"]["data"]
+    assert {s["id"]: s["in_blend"] for s in a["sources"]} == {"a": True, "b": False, "c": True, "d": True}
+    assert set(a["hourly"]["stats"]["t"]["n"]) <= {0, 3} and max(a["blocks_3h"]["votes_n"]) == 3 == max(a["daily"]["blend"]["votes_n"])
+    assert a["verification"]["leads"][1]["weights"]["t"][1] == 0
+    assert a["hourly"]["dew"][1][a["hourly"]["now_index"]] is not None, "nilainya sendiri tetap terlihat"
+
+
+def test_analysis_of_an_empty_database(built):
+    a = built(FakeDb(filled=False), THREE)[1]["analysis"]["data"]
+    json.dumps(a, allow_nan=False)
+    _sizes_match(a)
+    assert a["verification"] is None and a["station"] is None and a["daily"]["dates"] == [] and a["blocks_3h"]["times"] == []
+    assert a["notes"]["verification"] == "Belum ada data verifikasi untuk Semarang." and a["alert_log"] == {"since": None, "items": [], "unmapped": 0}
+
+
+def test_analysis_with_too_little_history_makes_no_claims(built):
+    db = FakeDb()
+    answer = db.answer
+    db.answer = lambda sql, args: [(NOW - 6 * 24 * H,)] if "min(valid_at)" in sql else answer(sql, args)
+    result, payloads = built(db)
+    v = payloads["analysis"]["data"]["verification"]
+    assert result["errors"] == {} and v["bias_applied"] is False and payloads["analysis"]["data"]["hourly"]["t_corrected"] is None
+    assert v["evaluation"] == [] == v["reliability"] and all(x["tuned"] is False and x["calibration"] is None and x["n_days"] == 5 for x in v["leads"])
+
+
+def test_a_failing_analysis_never_blocks_the_forecast(built, monkeypatch):
+    real = analysis.station_data
+    monkeypatch.setattr(analysis, "station_data", lambda *_: (_ for _ in ()).throw(ValueError("rusak")))
+    result, payloads = built(FakeDb(), THREE)
+    assert result["errors"] == {"analisis:semarang": "ValueError: rusak"} and result["forecasts"] == 3
+    assert "analysis" not in payloads and {"forecast", "analysis:pati", "analysis:rembang", "map"} <= set(payloads)
+    assert cli.failures(build=result)[0] == []
+    monkeypatch.setattr(analysis, "station_data", real)
+
+    monkeypatch.setattr(analysis.backtest, "evaluate", lambda *_: (_ for _ in ()).throw(ValueError("rusak")))
+    result, payloads = built(FakeDb(), THREE)
+    assert set(result["errors"]) == {"analisis:semarang", "analisis:pati"} and "analysis:rembang" in payloads
+
+    monkeypatch.setattr(analysis, "load_shared", lambda *_: (_ for _ in ()).throw(ValueError("rusak")))
+    result, payloads = built(FakeDb(), THREE)
+    assert result["errors"] == {"analisis": "ValueError: rusak"} and not any(k.startswith("analysis") for k in payloads)
+    assert {"forecast", "forecast:pati", "locations", "alerts", "map"} <= set(payloads)

@@ -33,7 +33,7 @@ cfg = settings()
 MEMORY_TTL_S = 30.0
 DB_RETRY_AFTER_S = 30.0          # setelah DB gagal, lewati DB selama ini supaya respons tetap cepat
 CACHE_CONTROL = "public, max-age=60, stale-while-revalidate=600, stale-if-error=86400"
-PER_LOCATION = {"forecast", "compare", "scores", "history", "insights", "ai_context"}
+PER_LOCATION = {"forecast", "compare", "scores", "history", "insights", "ai_context", "analysis"}
 AI_RATE_LIMIT = (10, 60.0)       # permintaan per jendela detik, per alamat klien
 
 
@@ -249,6 +249,11 @@ def get_scores(request: Request, loc: str | None = None):
 @app.get("/v1/history")
 def get_history(request: Request, loc: str | None = None):
     return _serve(request, "history", loc)
+
+
+@app.get("/v1/analysis")
+def get_analysis(request: Request, loc: str | None = None):
+    return _serve(request, "analysis", loc)
 
 
 @app.get("/v1/insights")

@@ -107,9 +107,12 @@ def _compare_metric(
     return mask, kept, [Test(metric, kind, code, stats.compare(ours - by_day(errors(fc)), h, rng)) for kind, code, fc in against]
 
 
-def evaluate(grid: Grid, truth: Truth, gap: int = 1) -> Evaluation:
-    """Skor di luar sampel + uji selisih gabungan terhadap tiga pembanding, pada kasus yang sama untuk semua sumber."""
-    hind = blending.walk_forward(grid, truth, gap=gap)
+def evaluate(grid: Grid, truth: Truth, gap: int = 1, hind: blending.Hindcast | None = None) -> Evaluation:
+    """Skor di luar sampel + uji selisih gabungan terhadap tiga pembanding, pada kasus yang sama untuk semua sumber.
+
+    `hind` = hasil `walk_forward` dengan `gap` yang sama bila sudah dihitung.
+    """
+    hind = hind or blending.walk_forward(grid, truth, gap=gap)
     idx = np.flatnonzero(hind.trained)
     if idx.size == 0:
         return Evaluation(0)

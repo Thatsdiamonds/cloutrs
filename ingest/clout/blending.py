@@ -24,6 +24,8 @@ MIN_DAY_MODELS = 2      # model berprakiraan lengkap minimal agar peluang harian
 
 # Keyakinan (heuristik v0, divalidasi di backtest): 0,6 × kesepakatan + 0,4 × rekam jejak
 CONF_HIGH, CONF_MID = 0.66, 0.40
+AGREEMENT_WEIGHT, HISTORY_WEIGHT = 0.6, 0.4
+BORROWED_FACTOR = 0.5   # rekam jejak yang dipinjam dari lokasi lain hanya dihitung separuh
 # Ubah ke 'validated' hanya setelah label terbukti membedakan pada semua lead di backtest, dan bertahan saat datanya bertambah.
 CONFIDENCE_STATUS = "experimental"
 SPREAD_ZERO_C = 2.0     # sebaran antarmodel yang dianggap "tidak sepakat sama sekali"
@@ -202,12 +204,12 @@ def _history_term(value: float, zero: float, basis: str) -> float:
     if basis == "equal" or not np.isfinite(value):
         return 0.0
     term = float(np.clip(1.0 - value / zero, 0.0, 1.0))
-    return term * 0.5 if basis == "borrowed" else term
+    return term * BORROWED_FACTOR if basis == "borrowed" else term
 
 
 def _daily_confidence(pd: np.ndarray, params: Params) -> np.ndarray:
     history = _history_term(params.hist_bsd, BRIER_ZERO, params.basis)
-    return np.where(np.isfinite(pd), 0.6 * np.abs(2 * pd - 1) + 0.4 * history, np.nan)
+    return np.where(np.isfinite(pd), AGREEMENT_WEIGHT * np.abs(2 * pd - 1) + HISTORY_WEIGHT * history, np.nan)
 
 
 def apply(params: Params, T: np.ndarray, P: np.ndarray, cat3: np.ndarray | None) -> Blend:
@@ -225,8 +227,8 @@ def apply(params: Params, T: np.ndarray, P: np.ndarray, cat3: np.ndarray | None)
     h_t = _history_term(params.hist_t_mae, MAE_ZERO_C, params.basis)
     h_3 = _history_term(params.hist_bs3, BRIER_ZERO, params.basis)
     agree_t = np.where(np.isfinite(spread), np.clip(1.0 - spread / SPREAD_ZERO_C, 0.0, 1.0), 0.0)
-    conf_t = np.where(np.isfinite(t), 0.6 * agree_t + 0.4 * h_t, np.nan)
-    conf3 = np.where(np.isfinite(p3), 0.6 * np.abs(2 * p3 - 1) + 0.4 * h_3, np.nan)
+    conf_t = np.where(np.isfinite(t), AGREEMENT_WEIGHT * agree_t + HISTORY_WEIGHT * h_t, np.nan)
+    conf3 = np.where(np.isfinite(p3), AGREEMENT_WEIGHT * np.abs(2 * p3 - 1) + HISTORY_WEIGHT * h_3, np.nan)
     conf3_h = np.repeat(conf3, 3, axis=-1)
     conf = np.where(np.isfinite(conf_t) & np.isfinite(conf3_h), 0.5 * conf_t + 0.5 * conf3_h,
                     np.where(np.isfinite(conf_t), conf_t, conf3_h))

@@ -9,6 +9,9 @@ from itertools import pairwise
 
 import numpy as np
 
+SHRINK_CASES = 5.0            # penyusutan bias per jam dan klimatologi per blok: bobot nilai acuan setara sekian kasus
+CALIBRATION_STRENGTH = 6.0    # penyusutan kalibrasi ke identitas, setara sekian kasus
+
 
 def nanmean(a: np.ndarray, axis: int | None = None):
     """np.nanmean yang diam (NaN) bila tidak ada satu nilai pun."""
@@ -44,7 +47,7 @@ def count_models(x: np.ndarray, w: np.ndarray) -> np.ndarray:
     return (np.isfinite(x) & (wb > 0)).sum(axis=0)
 
 
-def hourly_bias(fc: np.ndarray, obs: np.ndarray, shrink: float = 5.0) -> np.ndarray:
+def hourly_bias(fc: np.ndarray, obs: np.ndarray, shrink: float = SHRINK_CASES) -> np.ndarray:
     """Bias (prakiraan − observasi) per model per slot jam, disusutkan ke 0 bila sampel sedikit.
 
     fc: (M, D, 24), obs: (D, 24) → (M, 24)
@@ -96,7 +99,7 @@ def base_rate(obs: np.ndarray) -> float:
     return float(obs[ok].mean()) if ok.any() else float("nan")
 
 
-def block_climatology(obs: np.ndarray, shrink: float = 5.0) -> np.ndarray:
+def block_climatology(obs: np.ndarray, shrink: float = SHRINK_CASES) -> np.ndarray:
     """(D, 8) → (8,): porsi hujan tiap blok jam, disusutkan ke porsi semua blok bila sampelnya sedikit.
 
     Hujan di sini punya siklus harian yang kuat, jadi satu angka untuk semua jam terlalu mudah dikalahkan.
@@ -123,7 +126,7 @@ def vote(events: np.ndarray, w: np.ndarray) -> np.ndarray:
 CAL_EDGES = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
 
 
-def fit_calibration(prob: np.ndarray, obs: np.ndarray, strength: float = 6.0) -> dict:
+def fit_calibration(prob: np.ndarray, obs: np.ndarray, strength: float = CALIBRATION_STRENGTH) -> dict:
     """Kalibrasi per kelompok peluang, disusutkan ke identitas dan dipaksa monoton naik (PAVA)."""
     ok = np.isfinite(prob) & np.isfinite(obs)
     p, o = prob[ok], obs[ok]
