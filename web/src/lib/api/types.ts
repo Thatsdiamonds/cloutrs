@@ -501,6 +501,8 @@ export interface AnalysisData {
 	verification: AnalysisVerification | null;
 	/** null bila jangkauan bukan 'observed'; sebabnya di `notes.station` */
 	station: AnalysisStation | null;
+	/** null pada payload yang dibuat sebelum variabel ini disimpan */
+	extra: AnalysisExtra | null;
 	alert_log: AnalysisAlertLog;
 	/** kalimat siap tampil; null bila bloknya terisi dan tidak ada yang perlu dijelaskan */
 	notes: { verification: string | null; station: string | null };
@@ -560,17 +562,66 @@ export interface AnalysisRun {
 	n_values: number;
 }
 
+export type ExtraVar = 'pmsl' | 'gust' | 'vis' | 'cape' | 'lcc' | 'mcc' | 'hcc';
+
+/**
+ * Tekanan, hembusan, jarak pandang, CAPE, dan awan per lapisan. Tidak satu pun ikut gabungan, keyakinan, atau kesimpulan.
+ * Satuan: pmsl hPa, gust km/jam (tertinggi selama jam itu), vis m, cape J/kg, lcc/mcc/hcc %.
+ */
+export interface AnalysisExtra {
+	/** batas atas jarak pandang METAR: nilai stasiun sebesar ini berarti "10 km atau lebih" */
+	vis_cap_m: number;
+	/** [model][jam] sejajar `hourly.times`; baris model yang tidak punya variabelnya seluruhnya null */
+	hourly: Record<ExtraVar, Matrix> & {
+		/** tanpa `cape`: nilainya tidak sebanding antarmodel */
+		stats: Record<Exclude<ExtraVar, 'cape'>, HourlyStat>;
+	};
+	/** [model][hari] sejajar `daily.dates`, sehari penuh */
+	daily: Record<'pmsl_mean' | 'gust_max' | 'vis_min' | 'cape_max' | 'lcc_mean' | 'mcc_mean' | 'hcc_mean', Matrix>;
+	/** null bila `station` null */
+	station: {
+		/** 24 kolom seperti `station.by_hour`; `vis_below` = laporan di bawah `vis_cap_m` dari `vis_n` laporan */
+		by_hour: { qnh_mean: N[]; vis_n: number[]; vis_below: number[] };
+		/** sejajar `station.days.dates` */
+		days: { qnh_mean: N[]; vis_min: N[] };
+		/** sejajar `station.recent.times`. `gust` null = tidak dilaporkan, bukan nol; `sky` = notasi METAR; `base_m` = dasar terendah */
+		recent: { qnh: N[]; gust: N[]; vis: N[]; sky: (string | null)[]; base_m: N[] };
+	} | null;
+	/** galat mentah model terhadap stasiun; null bila jangkauan bukan 'observed' atau belum ada pasangan */
+	check: {
+		station: string;
+		elevation_m: N;
+		from: number;
+		to: number;
+		/** bias dan MAE null selama harinya kurang dari ini */
+		min_days: number;
+		rows: Array<{
+			var: 'pmsl' | 'vis';
+			lead: Lead;
+			id: string;
+			n_hours: number;
+			n_days: number;
+			/** prakiraan − stasiun: hPa, atau m sesudah model dipotong pada `vis_cap_m` */
+			bias: N;
+			mae: N;
+			/** hanya 'vis': jam saat stasiun melaporkan di bawah batas, dan MAE bila selalu ditebak sebesar batas itu */
+			n_below: N;
+			mae_cap: N;
+		}>;
+	} | null;
+}
+
 export interface AnalysisInventory {
 	forecasts: Array<{
 		source: string;
 		lead: Lead;
-		/** 'backfill' = arsip penyedia (hanya suhu dan hujan), 'live' = diambil sendiri tiap jam */
+		/** 'backfill' = arsip penyedia (tanpa kelembapan, angin rata-rata, dan awan), 'live' = diambil sendiri tiap jam */
 		origin: 'live' | 'backfill';
 		rows: number;
 		from: number;
 		to: number;
-		/** jumlah baris yang terisi per variabel */
-		filled: Record<'t' | 'rh' | 'precip' | 'ws' | 'wd' | 'tcc' | 'rain', number>;
+		/** jumlah baris yang terisi per variabel; variabel tambahan null pada payload lama */
+		filled: Record<'t' | 'rh' | 'precip' | 'ws' | 'wd' | 'tcc' | 'rain', number> & Record<ExtraVar, N>;
 	}>;
 	/** null bila jangkauan bukan 'observed' */
 	observations: {
@@ -578,7 +629,7 @@ export interface AnalysisInventory {
 		rows: number;
 		from: number;
 		to: number;
-		filled: Record<'t' | 'rh' | 'ws' | 'wd' | 'wx', number>;
+		filled: Record<'t' | 'rh' | 'ws' | 'wd' | 'wx', number> & Record<'qnh' | 'gust' | 'vis' | 'sky', N>;
 	} | null;
 }
 

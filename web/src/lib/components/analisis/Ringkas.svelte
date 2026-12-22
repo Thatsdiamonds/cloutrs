@@ -1,17 +1,17 @@
 <!-- Bagian 1–3: kepala dan status, peringatan dini, keadaan sekarang. -->
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import type { AnalysisAlertLog } from '../../api/types';
+	import type { AnalysisAlertLog, HourlyStat } from '../../api/types';
 	import { alertsUnchecked, COVERAGE, EXPERIMENTAL_NOTE, rainProb } from '../../copy';
 	import { app } from '../../state/app.svelte';
-	import { bearing, capCertainty } from '../../util/analysis';
+	import { bearing, capCertainty, skyMeaning, visText } from '../../util/analysis';
 	import { alertsAt, capLabels, compassLong } from '../../util/card';
 	import { num, pct, signed } from '../../util/format';
 	import { compass, fmtAgo, fmtStamp } from '../../util/time';
 	import { mergeSearch } from '../../util/urlstate';
 	import Bagian from './Bagian.svelte';
 	import type { Col } from './cols';
-	import { d, retry, st, timeCol, verifiedWord } from './data.svelte';
+	import { d, extraBadge, NO_EXTRA, retry, st, timeCol, verifiedWord } from './data.svelte';
 	import DataTable from './DataTable.svelte';
 	import Kunci from './Kunci.svelte';
 	import Perlu from './Perlu.svelte';
@@ -64,22 +64,48 @@
 		const h = f.hourly;
 		return { time: h.times[i], t: h.t[i], rh: h.rh[i], ws: h.ws[i], wd: h.wd[i], p: h.rain_prob[i], mm: h.precip[i], tcc: h.tcc[i] };
 	});
+	/** laporan yang sama dengan `obs`; kosong bila laporan terakhir payload analisis bukan laporan itu */
+	const more = $derived.by(() => {
+		const r = d.a?.station?.recent;
+		const x = d.a?.extra?.station?.recent;
+		const i = r && obs ? r.times.lastIndexOf(obs.at) : -1;
+		return x && i >= 0 ? { qnh: x.qnh[i], gust: x.gust[i], vis: x.vis[i], sky: x.sky[i], base: x.base_m[i] } : null;
+	});
+	const cap = $derived(d.a?.extra?.vis_cap_m ?? 10_000);
+	/** terendah–tertinggi antarmodel pada jam gabungan yang dibandingkan */
+	function range(s: HourlyStat | undefined, digits: 0 | 1, scale = 1): string {
+		const i = d.a && at ? d.a.hourly.times.indexOf(at.time) : -1;
+		const lo = s?.min[i] ?? null;
+		const hi = s?.max[i] ?? null;
+		return lo === null || hi === null ? '–' : `${num(lo / scale, digits)}–${num(hi / scale, digits)}`;
+	}
+	const checked = (k: 'pmsl' | 'vis'): string => (extraBadge(k) === 'G' ? 'galat mentah di bagian 16' : 'belum diverifikasi');
 	interface NowRow {
 		name: string;
 		unit: string;
 		obs: string;
+		range: string;
 		blend: string;
 		diff: string;
 		status: string;
 	}
 	const nowRows = $derived<NowRow[]>([
-		{ name: 'Suhu', unit: '°C', obs: num(obs?.t ?? null, 0), blend: num(at?.t ?? null), diff: obs?.t != null && at?.t != null ? signed(at.t - obs.t) : '–', status: verifiedWord() },
-		{ name: 'Kelembapan', unit: '%', obs: num(obs?.rh ?? null, 0), blend: num(at?.rh ?? null, 0), diff: obs?.rh != null && at?.rh != null ? signed(at.rh - obs.rh) : '–', status: 'belum diverifikasi' },
-		{ name: 'Kecepatan angin', unit: 'km/jam', obs: num(obs?.ws ?? null), blend: num(at?.ws ?? null), diff: obs?.ws != null && at?.ws != null ? signed(at.ws - obs.ws) : '–', status: 'belum diverifikasi' },
-		{ name: 'Arah asal angin', unit: '°', obs: obs?.wd != null ? `${num(obs.wd, 0)} ${compass(obs.wd)}` : '–', blend: at?.wd != null ? `${num(at.wd, 0)} ${compass(at.wd)}` : '–', diff: '–', status: 'belum diverifikasi' },
-		{ name: 'Hujan', unit: '', obs: obs?.rain === 1 ? 'tercatat' : obs?.rain === 0 ? 'tidak tercatat' : '–', blend: `${rainProb(app.rainBasis).name} ${pct(at?.p ?? null)}`, diff: '–', status: verifiedWord() },
-		{ name: 'Titik embun', unit: '°C', obs: num(recent?.dew ?? null), blend: '–', diff: '–', status: 'belum diverifikasi' },
-		{ name: 'Indeks panas', unit: '°C', obs: num(recent?.heat ?? null), blend: '–', diff: '–', status: 'belum diverifikasi' }
+		{ name: 'Suhu', unit: '°C', obs: num(obs?.t ?? null, 0), range: range(d.a?.hourly.stats.t, 1), blend: num(at?.t ?? null), diff: obs?.t != null && at?.t != null ? signed(at.t - obs.t) : '–', status: verifiedWord() },
+		{ name: 'Kelembapan', unit: '%', obs: num(obs?.rh ?? null, 0), range: range(d.a?.hourly.stats.rh, 0), blend: num(at?.rh ?? null, 0), diff: obs?.rh != null && at?.rh != null ? signed(at.rh - obs.rh) : '–', status: 'belum diverifikasi' },
+		{ name: 'Kecepatan angin', unit: 'km/jam', obs: num(obs?.ws ?? null), range: range(d.a?.hourly.stats.ws, 1), blend: num(at?.ws ?? null), diff: obs?.ws != null && at?.ws != null ? signed(at.ws - obs.ws) : '–', status: 'belum diverifikasi' },
+		{ name: 'Arah asal angin', unit: '°', obs: obs?.wd != null ? `${num(obs.wd, 0)} ${compass(obs.wd)}` : '–', range: '–', blend: at?.wd != null ? `${num(at.wd, 0)} ${compass(at.wd)}` : '–', diff: '–', status: 'belum diverifikasi' },
+		{ name: 'Hujan', unit: '', obs: obs?.rain === 1 ? 'tercatat' : obs?.rain === 0 ? 'tidak tercatat' : '–', range: '–', blend: `${rainProb(app.rainBasis).name} ${pct(at?.p ?? null)}`, diff: '–', status: verifiedWord() },
+		{ name: 'Titik embun', unit: '°C', obs: num(recent?.dew ?? null), range: range(d.a?.hourly.stats.dew, 1), blend: '–', diff: '–', status: 'belum diverifikasi' },
+		{ name: 'Indeks panas', unit: '°C', obs: num(recent?.heat ?? null), range: range(d.a?.hourly.stats.heat, 1), blend: '–', diff: '–', status: 'belum diverifikasi' },
+		...(d.a?.extra
+			? [
+					{ name: 'Tekanan udara (permukaan laut)', unit: 'hPa', obs: num(more?.qnh ?? null, 0), range: range(d.a.extra.hourly.stats.pmsl, 1), blend: '–', diff: '–', status: checked('pmsl') },
+					{ name: 'Hembusan angin', unit: 'km/jam', obs: more ? (more.gust === null ? 'tidak dilaporkan' : num(more.gust)) : '–', range: range(d.a.extra.hourly.stats.gust, 1), blend: '–', diff: '–', status: 'belum diverifikasi' },
+					{ name: 'Jarak pandang', unit: 'km', obs: visText(more?.vis ?? null, cap), range: range(d.a.extra.hourly.stats.vis, 1, 1000), blend: '–', diff: '–', status: checked('vis') },
+					{ name: 'Awan', unit: '', obs: more?.sky ? skyMeaning(more.sky) : '–', range: `${range(d.a.extra.hourly.stats.lcc, 0)}% rendah, ${range(d.a.extra.hourly.stats.mcc, 0)}% menengah, ${range(d.a.extra.hourly.stats.hcc, 0)}% tinggi`, blend: at?.tcc != null ? `${num(at.tcc, 0)}% tutupan total` : '–', diff: '–', status: 'belum diverifikasi' },
+					{ name: 'Dasar awan terendah', unit: 'm', obs: num(more?.base ?? null, 0), range: '–', blend: '–', diff: '–', status: 'tidak diprakirakan' }
+				]
+			: [])
 	]);
 </script>
 
@@ -181,12 +207,13 @@
 		cols={[
 			{ id: 'n', head: 'Variabel', value: (r) => r.name },
 			{ id: 'o', head: 'Stasiun', value: (r) => r.obs },
+			{ id: 'r', head: 'Model', title: 'Terendah–tertinggi antarmodel yang ikut gabungan, nilai mentah', value: (r) => r.range },
 			{ id: 'b', head: 'Gabungan', value: (r) => r.blend },
 			{ id: 'd', head: 'Selisih', value: (r) => r.diff, title: 'Gabungan dikurangi stasiun' },
 			{ id: 'u', head: 'Satuan', left: true, value: (r) => r.unit },
 			{ id: 's', head: 'Status prakiraan', left: true, value: (r) => r.status, tone: () => 'dim' }
 		]}
-		note="Stasiun membulatkan suhu ke 1 °C, jadi selisih di bawah 0,5 °C tidak berarti. Titik embun dan indeks panas dihitung dari suhu dan kelembapan laporan terakhir."
+		note="Stasiun membulatkan suhu ke 1 °C, jadi selisih di bawah 0,5 °C tidak berarti. Titik embun dan indeks panas dihitung dari suhu dan kelembapan laporan terakhir. {d.a?.extra ? 'Tekanan stasiun (QNH) dibulatkan ke bawah ke 1 hPa. Tidak ada laporan hembusan bukan berarti hembusannya nol.' : d.a ? NO_EXTRA : ''}"
 	/>
 </Bagian>
 

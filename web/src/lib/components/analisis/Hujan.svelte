@@ -1,6 +1,6 @@
 <!-- Bagian 6 dan 7: hujan per blok 3 jam, dan angka harian per model. -->
 <script lang="ts">
-	import type { N } from '../../api/types';
+	import type { AnalysisExtra, N } from '../../api/types';
 	import { rainProb } from '../../copy';
 	import { app } from '../../state/app.svelte';
 	import { byTime, VERDICT_LABEL } from '../../util/analysis';
@@ -11,7 +11,7 @@
 	import RainGrid from '../RainGrid.svelte';
 	import Bagian from './Bagian.svelte';
 	import { sourceLook, type Col } from './cols';
-	import { d, retry, st, timeCol, verifiedWord } from './data.svelte';
+	import { CAPE_NOTE, d, NO_EXTRA, retry, st, timeCol, verifiedWord } from './data.svelte';
 	import DataTable from './DataTable.svelte';
 	import Legenda from './Legenda.svelte';
 	import Perlu from './Perlu.svelte';
@@ -82,7 +82,12 @@
 	}
 	const dayRows = $derived<DayRow[]>(day ? day.dates.flatMap((_, i) => [-1, ...(a?.model_ids.map((_, m) => m) ?? [])].map((m) => ({ i, m }))) : []);
 	const dv = (k: 't_min' | 't_max' | 'precip' | 'ws_mean' | 'ws_max' | 'rh_mean' | 'tcc_mean' | 'dew_mean' | 'heat_max') => (r: DayRow): N => (r.m >= 0 ? (day?.[k][r.m][r.i] ?? null) : k === 't_min' || k === 't_max' || k === 'precip' ? (day?.blend[k][r.i] ?? null) : null);
+	const xv = (k: keyof AnalysisExtra['daily'], scale = 1) => (r: DayRow): N => {
+		const v = r.m >= 0 ? (a?.extra?.daily[k][r.m]?.[r.i] ?? null) : null;
+		return v === null ? null : v / scale;
+	};
 	const XB = 'Belum diverifikasi';
+	const XN = 'Per model, belum diverifikasi';
 	const TG = $derived(`Suhu [${verifiedWord()}]`);
 	const DAILY = $derived<Array<Col<DayRow>>>([
 		{ id: 'date', head: 'Hari', left: true, value: (r) => day?.dates[r.i] ?? '', text: (r) => fmtIsoDate(day?.dates[r.i] ?? '') },
@@ -96,7 +101,18 @@
 		{ id: 'rh', head: 'RH', unit: '%', group: XB, digits: 0, value: dv('rh_mean') },
 		{ id: 'tcc', head: 'awan', unit: '%', group: XB, digits: 0, value: dv('tcc_mean') },
 		{ id: 'dew', head: 'titik embun', unit: '°C', group: XB, value: dv('dew_mean') },
-		{ id: 'heat', head: 'indeks panas maks', unit: '°C', group: XB, value: dv('heat_max') }
+		{ id: 'heat', head: 'indeks panas maks', unit: '°C', group: XB, value: dv('heat_max') },
+		...(a?.extra
+			? ([
+					{ id: 'pm', head: 'tekanan', unit: 'hPa', group: XN, title: 'Rata-rata sehari, permukaan laut', value: xv('pmsl_mean') },
+					{ id: 'gx', head: 'hembusan maks', unit: 'km/jam', group: XN, value: xv('gust_max') },
+					{ id: 'vn', head: 'jarak pandang min', unit: 'km', group: XN, value: xv('vis_min', 1000) },
+					{ id: 'cx', head: 'CAPE maks', unit: 'J/kg', group: XN, digits: 0, title: 'Jangan dibandingkan antarmodel', value: xv('cape_max') },
+					{ id: 'lc', head: 'awan rendah', unit: '%', group: XN, digits: 0, value: xv('lcc_mean') },
+					{ id: 'mc', head: 'menengah', unit: '%', group: XN, digits: 0, value: xv('mcc_mean') },
+					{ id: 'hc', head: 'tinggi', unit: '%', group: XN, digits: 0, value: xv('hcc_mean') }
+				] satisfies Array<Col<DayRow>>)
+			: [])
 	]);
 	interface Full {
 		date: string;
@@ -161,6 +177,6 @@
 <Bagian id="harian" no={7} title="Angka harian per model" status={st('analysis')} onretry={retry('analysis')} meta={['Hari 00.00–24.00 WIB', a && `butuh ≥ ${a.method.min_hours_day} jam per hari`, `Suhu dan ada/tidaknya hujan: ${verifiedWord()}; lainnya belum diverifikasi`]} skeleton="380px">
 	{#if day}
 		<DataTable title="Gabungan Clout: sehari penuh dan sisa hari" file="harian-gabungan" cols={FULL} rows={full} note="Dua cakupan yang berbeda: angka sehari penuh memuat jam yang sudah lewat, sedangkan sisa hari hanya jam yang belum. Untuk hari ini keduanya memang tidak sama." />
-		<DataTable title="Tiap model per hari" file="harian-per-model" cols={DAILY} rows={dayRows} max={460} note="Gabungan Clout hanya punya suhu dan hujan pada tabel ini. Hari dengan jam yang tidak lengkap ditandai dengan jumlah jamnya." />
+		<DataTable title="Tiap model per hari" file="harian-per-model" cols={DAILY} rows={dayRows} max={460} note="Gabungan Clout hanya punya suhu dan hujan pada tabel ini. Hari dengan jam yang tidak lengkap ditandai dengan jumlah jamnya. {a?.extra ? CAPE_NOTE : NO_EXTRA}" />
 	{/if}
 </Bagian>

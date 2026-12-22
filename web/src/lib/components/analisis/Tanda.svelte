@@ -10,6 +10,7 @@
 	};
 	const TEXT: Record<Badge, { text: string; title: string }> = {
 		V: { text: 'diverifikasi', title: 'Dicocokkan dengan laporan stasiun; jumlah kasusnya disebut di dekat angkanya' },
+		G: { text: 'galat mentah terukur', title: 'Dibandingkan dengan laporan stasiun tanpa koreksi (bagian 16); tidak ikut gabungan maupun keyakinan' },
 		BV: { text: 'belum diverifikasi', title: 'Belum pernah dicocokkan dengan pengamatan' },
 		E: { text: 'eksperimental', title: 'Belum terbukti membedakan prakiraan yang tepat dan yang tidak' },
 		BMKG: { text: 'resmi BMKG', title: 'Dikutip apa adanya dari BMKG' },

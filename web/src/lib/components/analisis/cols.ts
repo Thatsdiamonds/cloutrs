@@ -21,7 +21,7 @@ export interface Col<R> {
 	tone?: (row: R, i: number) => string | undefined;
 }
 
-export type Badge = 'V' | 'BV' | 'E' | 'BMKG' | 'STN';
+export type Badge = 'V' | 'G' | 'BV' | 'E' | 'BMKG' | 'STN';
 
 /** Nama pendek dan warna sebuah sumber, termasuk pembanding yang bukan model. */
 export function sourceLook(id: string, label: string): { short: string; color: string; dash?: number[]; width: number; role: string } {

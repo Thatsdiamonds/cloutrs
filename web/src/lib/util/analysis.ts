@@ -206,6 +206,28 @@ export function metarText(code: string): string {
 		.join('; ');
 }
 
+/* ---------- jarak pandang dan awan ---------- */
+
+/** Jarak pandang stasiun dalam km; pada batas METAR artinya "sejauh itu atau lebih". */
+export const visText = (m: N, cap: number): string => (m === null ? '–' : m >= cap ? `≥ ${num(cap / 1000, 0)}` : num(m / 1000, 1));
+
+const COVER: Record<string, string> = { FEW: 'sedikit (1–2/8)', SCT: 'tersebar (3–4/8)', BKN: 'hampir tertutup (5–7/8)', OVC: 'tertutup (8/8)', VV: 'langit tertutup, jarak pandang tegak' };
+const CLEAR: Record<string, string> = { NSC: 'tidak ada awan penting', NCD: 'tidak ada awan terdeteksi', SKC: 'langit cerah', CLR: 'tidak ada awan terdeteksi', CAVOK: 'tidak ada awan penting, jarak pandang ≥ 10 km' };
+
+/** Arti lapisan awan METAR, mis. "FEW018" → "sedikit (1–2/8) di 550 m". Dasar dalam ratusan kaki dibulatkan ke 10 m. */
+export function skyMeaning(sky: string): string {
+	return sky
+		.trim()
+		.split(/\s+/)
+		.map((part) => {
+			if (CLEAR[part]) return CLEAR[part];
+			const m = /^(FEW|SCT|BKN|OVC|VV)(\d{3}|\/\/\/)$/.exec(part);
+			if (!m) return part;
+			return m[2] === '///' ? `${COVER[m[1]]}, dasar tidak dilaporkan` : `${COVER[m[1]]} di ${num(Math.round((Number(m[2]) * 30.48) / 10) * 10, 0)} m`;
+		})
+		.join('; ');
+}
+
 /** Nama model menurut urutan matriks payload; sumber gabungan uji ikut dikenali. */
 export function sourceNames(a: Pick<AnalysisData, 'sources'>): (id: string) => string {
 	const m = new Map(a.sources.map((s) => [s.id, s.label]));

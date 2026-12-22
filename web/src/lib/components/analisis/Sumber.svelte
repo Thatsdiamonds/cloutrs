@@ -1,6 +1,6 @@
 <!-- Bagian 18–21: sumber dan run, isi basis data, semua lokasi, metode dan yang belum tersedia. -->
 <script lang="ts">
-	import type { AnalysisInventory, AnalysisRun, MapPoint } from '../../api/types';
+	import type { AnalysisInventory, AnalysisRun, ExtraVar, MapPoint } from '../../api/types';
 	import { safeUrl } from '../../api/guards';
 	import { COVERAGE, SKILL } from '../../copy';
 	import { app } from '../../state/app.svelte';
@@ -9,7 +9,7 @@
 	import { compass, fmtAgo, fmtStamp } from '../../util/time';
 	import Bagian from './Bagian.svelte';
 	import type { Col } from './cols';
-	import { d, retry, st, timeCol } from './data.svelte';
+	import { d, NO_EXTRA, retry, st, timeCol } from './data.svelte';
 	import DataTable from './DataTable.svelte';
 	import Kunci from './Kunci.svelte';
 	import Perlu from './Perlu.svelte';
@@ -61,9 +61,17 @@
 		{ id: 'n', head: 'n nilai', digits: 0, value: (r) => r.n_values }
 	];
 
+	const EXTRA: ReadonlyArray<readonly [ExtraVar, string]> = [['pmsl', 'tekanan'], ['gust', 'hembusan'], ['vis', 'jarak pandang'], ['cape', 'CAPE'], ['lcc', 'awan rendah'], ['mcc', 'awan menengah'], ['hcc', 'awan tinggi']];
+	/** jam (dari sumbu per jam) yang terisi; 0 berarti model itu tidak menyediakannya */
+	const HAS: Array<Col<number>> = [
+		{ id: 's', head: 'Model', value: (k) => d.name(a?.model_ids[k] ?? '') },
+		...EXTRA.map(([key, head]): Col<number> => ({ id: key, head, value: (k) => a?.extra?.hourly[key][k].filter((v) => v !== null).length ?? null, digits: 0, text: (k) => (a?.extra?.hourly[key][k].some((v) => v !== null) ? 'ada' : '–') }))
+	];
+
 	/* ---------- basis data ---------- */
 	type Inv = AnalysisInventory['forecasts'][number];
-	const VARS = [['t', 'suhu'], ['precip', 'hujan'], ['rain', 'hujan ya/tidak'], ['rh', 'RH'], ['ws', 'angin'], ['wd', 'arah'], ['tcc', 'awan']] as const;
+	const VARS = [['t', 'suhu'], ['precip', 'hujan'], ['rain', 'hujan ya/tidak'], ['rh', 'RH'], ['ws', 'angin'], ['wd', 'arah'], ['tcc', 'awan'], ...EXTRA] as const;
+	const share = (n: number | null, rows: number): number | null => (n === null || !rows ? null : n / rows);
 	const INV: Array<Col<Inv>> = [
 		{ id: 's', head: 'Sumber', value: (r) => d.name(r.source) },
 		{ id: 'l', head: 'jarak', left: true, value: (r) => r.lead, text: (r) => LEAD_LABEL[r.lead] },
@@ -71,7 +79,7 @@
 		{ id: 'n', head: 'baris', digits: 0, value: (r) => r.rows },
 		timeCol((r) => r.from, 'dari', true),
 		timeCol((r) => r.to, 'sampai', true),
-		...VARS.map(([k, head]): Col<Inv> => ({ id: k, head, group: 'Porsi baris yang terisi', value: (r) => (r.rows ? r.filled[k] / r.rows : null), text: (r) => (r.rows ? pct(r.filled[k] / r.rows) : '–'), tone: (r) => (r.filled[k] === 0 ? 'dim' : undefined) }))
+		...VARS.map(([k, head]): Col<Inv> => ({ id: k, head, group: 'Porsi baris yang terisi', value: (r) => share(r.filled[k], r.rows), text: (r) => pct(share(r.filled[k], r.rows)), tone: (r) => (r.filled[k] === 0 ? 'dim' : undefined) }))
 	];
 
 	/* ---------- semua lokasi ---------- */
@@ -106,11 +114,8 @@
 	/* ---------- metode ---------- */
 	const m = $derived(a?.method ?? null);
 	const SCHEMA: Array<[string, string]> = [
-		['Tekanan udara (permukaan laut dan permukaan)', 'Open-Meteo; METAR lewat IEM'],
-		['Hembusan angin', 'Open-Meteo; METAR lewat IEM'],
-		['CAPE, CIN, indeks angkat', 'Open-Meteo, tidak semua model'],
-		['Jarak pandang', 'Open-Meteo; METAR lewat IEM; BMKG'],
-		['Awan rendah, menengah, tinggi, dan tinggi dasar awan', 'Open-Meteo; METAR lewat IEM'],
+		['Tekanan di permukaan tanah', 'Open-Meteo'],
+		['CIN dan indeks angkat', 'Open-Meteo, tidak semua model'],
 		['Radiasi, lama penyinaran, evapotranspirasi', 'Open-Meteo'],
 		['Kode cuaca model, hujan konvektif, uap air kolom, level beku, udara atas', 'Open-Meteo'],
 		['Peluang dari anggota ensemble', 'Open-Meteo Ensemble API'],
@@ -121,11 +126,16 @@
 	];
 	const missing = [
 		...SCHEMA.map(([what, src]) => ({ what, why: 'Belum disimpan: basis data belum punya kolomnya', src })),
+		{ what: 'Jarak pandang BMKG', why: 'Kolomnya ada di jawaban BMKG, tetapi kosong di semua entri saat diperiksa 23 Des 2026', src: 'BMKG' },
+		{ what: 'Ketepatan hembusan angin', why: 'Stasiun hampir tidak pernah melaporkan hembusan, dan laporan tanpa hembusan bukan berarti nol', src: '–' },
+		{ what: 'Gabungan atau rata-rata CAPE', why: 'Nilai antarmodel tidak sebanding: penyedia tidak menjelaskan parsel udara yang dipakai', src: '–' },
+		{ what: 'Awan per lapisan yang lampau', why: 'Tidak ada di arsip prakiraan penyedia; baru terkumpul sejak 23 Des 2026', src: '–' },
+		{ what: 'Prakiraan tinggi dasar awan', why: 'Belum diambil dari model; yang tampil hanya laporan stasiun', src: '–' },
 		{ what: 'Kelembapan, angin, dan awan lampau', why: 'Kolomnya ada, tetapi arsipnya belum diambil; tanpa ini keduanya belum bisa diverifikasi', src: 'Open-Meteo' },
 		{ what: 'Riwayat lebih panjang untuk Pati, Juwana, dan Rembang', why: 'Pengumpulannya baru mulai 18 Des 2026', src: 'Open-Meteo' },
 		{ what: 'Jumlah hujan (mm) di stasiun', why: 'Tidak dilaporkan sumber mana pun yang dipakai', src: '–' },
 		{ what: 'Jam hujan per hari', why: 'Tidak ditampilkan: ECMWF AIFS meratakan hujan 6 jam ke tiap jam, jadi angkanya semu', src: '–' },
-		{ what: 'Suhu bola basah', why: 'Butuh tekanan udara', src: '–' },
+		{ what: 'Suhu bola basah', why: 'Belum dihitung: tekanan udara sudah ada, rumusnya belum dipasang dan diuji', src: '–' },
 		{ what: 'Kelas bahaya panas', why: 'Ambangnya belum diuji untuk lokasi ini', src: '–' },
 		{ what: 'Peluang hujan melampaui takaran tertentu', why: 'Tidak ada pengukuran mm untuk mengujinya', src: '–' },
 		{ what: 'Suhu terendah dan tertinggi harian BMKG', why: 'BMKG hanya memberi 8 titik waktu per hari', src: 'BMKG' }
@@ -134,6 +144,11 @@
 
 <Bagian id="sumber" no={18} title="Sumber dan run" status={st('forecast')} onretry={retry('forecast')} meta={['Keadaan sumber dari pembaruan terakhir', a && 'paling banyak 8 run terbaru per sumber']} skeleton="420px">
 	<DataTable title="Keadaan tiap sumber" file="sumber" cols={SOURCES} rows={sources} max={420} />
+	{#if a?.extra}
+		<DataTable title="Variabel tambahan yang disediakan tiap model" file="variabel-tambahan" cols={HAS} rows={a.model_ids.map((_, k) => k)} note="Dilihat dari prakiraan pada halaman ini. BMKG tidak memberi satu pun: kolom jarak pandangnya kosong di semua entri saat diperiksa 23 Des 2026." />
+	{:else if a}
+		<p class="catatan">{NO_EXTRA}</p>
+	{/if}
 	{#if a}
 		<DataTable title="Run terbaru" file="run" cols={RUNS} rows={a.runs} max={300} note={'"Terakhir terlihat" = terakhir kali isi run itu masih sama saat diambil, bukan waktu pertama kali tersedia. "Perkiraan" = penyedia tidak melaporkan waktu dijalankannya.'} />
 	{:else}
@@ -150,13 +165,13 @@
 				items={[
 					['Laporan stasiun', `${o.station}, ${num(o.rows, 0)} baris`],
 					['Rentang', `${fmtStamp(o.from, off)} – ${fmtStamp(o.to, off)}`],
-					['Terisi', o.rows ? `suhu ${pct(o.filled.t / o.rows)}, RH ${pct(o.filled.rh / o.rows)}, angin ${pct(o.filled.ws / o.rows)}, arah ${pct(o.filled.wd / o.rows)}, kode cuaca ${pct(o.filled.wx / o.rows)}` : null]
+					['Terisi', o.rows ? `suhu ${pct(o.filled.t / o.rows)}, RH ${pct(o.filled.rh / o.rows)}, angin ${pct(o.filled.ws / o.rows)}, arah ${pct(o.filled.wd / o.rows)}, kode cuaca ${pct(o.filled.wx / o.rows)}${o.filled.qnh === null ? '' : `, tekanan ${pct(share(o.filled.qnh, o.rows))}, jarak pandang ${pct(share(o.filled.vis, o.rows))}, awan ${pct(share(o.filled.sky, o.rows))}, hembusan ${num(o.filled.gust, 0)} laporan`}` : null]
 				]}
 			/>
 		{:else}
 			<p class="teks">{a.notes.station}</p>
 		{/if}
-		<p class="catatan">Arsip penyedia hanya memuat suhu dan hujan. Kelembapan, angin, dan awan baru terkumpul sejak 22 Des 2026, karena itu belum bisa diverifikasi. Kode cuaca stasiun memang kosong saat tidak ada cuaca yang perlu dilaporkan.</p>
+		<p class="catatan">Arsip penyedia yang diambil memuat suhu, hujan, dan tekanan; hembusan, CAPE, dan jarak pandang hanya dari sebagian model. Kelembapan, angin, dan awan total baru terkumpul sejak 22 Des 2026 dan awan per lapisan sejak 23 Des 2026, karena itu belum diverifikasi. Hembusan jarang dilaporkan stasiun; kolom yang kosong bukan berarti nol. Kode cuaca stasiun memang kosong saat tidak ada cuaca yang perlu dilaporkan.</p>
 	{/if}
 </Bagian>
 

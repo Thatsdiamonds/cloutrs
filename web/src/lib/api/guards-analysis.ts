@@ -4,10 +4,11 @@
  *  - blok lain yang rusak → dikosongkan dan dicatat, supaya bagian lain halaman tetap berisi.
  * Semua matriks keluar dengan ukuran pasti, jadi tampilan tidak perlu memeriksa panjangnya.
  */
-import { axis, bit, bool, col, deg, int, isNum, isObj, list, num, obj, oneOf, ShapeError, str, strOrNull, unit01, type Axis, type Ctx, type Obj } from './guard-kit';
+import { axis, bit, bool, col, Ctx, deg, int, isNum, isObj, list, num, obj, oneOf, ShapeError, str, strOrNull, unit01, type Axis, type Obj } from './guard-kit';
 import type {
 	AnalysisAlertLog,
 	AnalysisData,
+	AnalysisExtra,
 	AnalysisInventory,
 	AnalysisMethod,
 	AnalysisRun,
@@ -18,6 +19,7 @@ import type {
 	Contingency,
 	Evaluation,
 	EvaluationMetric,
+	ExtraVar,
 	HourlyStat,
 	HourlyStatKey,
 	Lead,
@@ -31,6 +33,9 @@ import type {
 
 const LEADS = ['d0', 'd1', 'd2'] as const;
 const METRICS = ['t_mae', 'rain_brier_3h', 'rain_brier_daily'] as const;
+const EXTRA_VARS = ['pmsl', 'gust', 'vis', 'cape', 'lcc', 'mcc', 'hcc'] as const;
+const EXTRA_STATS = ['pmsl', 'gust', 'vis', 'lcc', 'mcc', 'hcc'] as const;
+const EXTRA_DAILY = ['pmsl_mean', 'gust_max', 'vis_min', 'cape_max', 'lcc_mean', 'mcc_mean', 'hcc_mean'] as const;
 const STAT_KEYS: readonly HourlyStatKey[] = ['t', 'rh', 'precip', 'ws', 'tcc', 'dew', 'heat'];
 
 const sub = (ctx: Ctx, v: unknown, path: string): Obj => {
@@ -132,6 +137,12 @@ function filled<K extends string>(raw: unknown, keys: readonly K[]): Record<K, n
 	return Object.fromEntries(keys.map((k) => [k, count(o[k])])) as Record<K, number>;
 }
 
+/** Hitungan yang belum ada di payload lama: null, supaya tidak terbaca sebagai "kosong seluruhnya". */
+function filledLater<K extends string>(raw: unknown, keys: readonly K[]): Record<K, N> {
+	const o = isObj(raw) ? raw : {};
+	return Object.fromEntries(keys.map((k) => [k, isNum(o[k]) ? count(o[k]) : null])) as Record<K, N>;
+}
+
 function inventory(ctx: Ctx, raw: unknown): AnalysisInventory {
 	const v = sub(ctx, raw, 'data.inventory');
 	const o = v.observations;
@@ -139,9 +150,9 @@ function inventory(ctx: Ctx, raw: unknown): AnalysisInventory {
 		forecasts: objects(ctx, v.forecasts, 'data.inventory.forecasts').flatMap((f) => {
 			const l = lead(f.lead);
 			if (!l || !isNum(f.from) || !isNum(f.to)) return [];
-			return [{ source: str(f.source), lead: l, origin: f.origin === 'live' ? ('live' as const) : ('backfill' as const), rows: count(f.rows), from: f.from, to: f.to, filled: filled(f.filled, ['t', 'rh', 'precip', 'ws', 'wd', 'tcc', 'rain'] as const) }];
+			return [{ source: str(f.source), lead: l, origin: f.origin === 'live' ? ('live' as const) : ('backfill' as const), rows: count(f.rows), from: f.from, to: f.to, filled: { ...filled(f.filled, ['t', 'rh', 'precip', 'ws', 'wd', 'tcc', 'rain'] as const), ...filledLater(f.filled, EXTRA_VARS) } }];
 		}),
-		observations: isObj(o) && isNum(o.from) && isNum(o.to) ? { station: str(o.station), rows: count(o.rows), from: o.from, to: o.to, filled: filled(o.filled, ['t', 'rh', 'ws', 'wd', 'wx'] as const) } : null
+		observations: isObj(o) && isNum(o.from) && isNum(o.to) ? { station: str(o.station), rows: count(o.rows), from: o.from, to: o.to, filled: { ...filled(o.filled, ['t', 'rh', 'ws', 'wd', 'wx'] as const), ...filledLater(o.filled, ['qnh', 'gust', 'vis', 'sky'] as const) } } : null
 	};
 }
 
@@ -338,6 +349,53 @@ function station(ctx: Ctx, raw: unknown): AnalysisStation | null {
 	};
 }
 
+function extraCheck(ctx: Ctx, raw: unknown): NonNullable<AnalysisExtra['check']> | null {
+	if (!isObj(raw)) return null;
+	const path = 'data.extra.check';
+	return {
+		station: str(raw.station),
+		elevation_m: num(raw.elevation_m),
+		from: num(raw.from) ?? 0,
+		to: num(raw.to) ?? 0,
+		min_days: count(raw.min_days),
+		rows: objects(ctx, raw.rows, `${path}.rows`).flatMap((r) => {
+			const name = oneOf(r.var, ['pmsl', 'vis'] as const);
+			const l = lead(r.lead);
+			return name && l ? [{ var: name, lead: l, id: str(r.id), n_hours: count(r.n_hours), n_days: count(r.n_days), bias: num(r.bias), mae: num(r.mae), n_below: num(r.n_below), mae_cap: num(r.mae_cap) }] : [];
+		})
+	};
+}
+
+function extra(ctx: Ctx, raw: unknown, M: number, hx: Axis, D: number, stn: { days: number; recent: Axis } | null): AnalysisExtra {
+	const path = 'data.extra';
+	const x = obj(raw, path);
+	const h = sub(ctx, x.hourly, `${path}.hourly`);
+	const stats = sub(ctx, h.stats, `${path}.hourly.stats`);
+	const day = sub(ctx, x.daily, `${path}.daily`);
+	const s = x.station;
+	let own: AnalysisExtra['station'] = null;
+	if (isObj(s) && stn) {
+		const p = `${path}.station`;
+		const [bh, bd, r] = (['by_hour', 'days', 'recent'] as const).map((k) => sub(ctx, s[k], `${p}.${k}`));
+		const rec = <T>(k: string, c: (v: unknown) => T): T[] => col(ctx, stn.recent, r[k], `${p}.recent.${k}`, c);
+		own = {
+			by_hour: { qnh_mean: row(ctx, bh.qnh_mean, 24, `${p}.by_hour.qnh_mean`, num), vis_n: row(ctx, bh.vis_n, 24, `${p}.by_hour.vis_n`, count), vis_below: row(ctx, bh.vis_below, 24, `${p}.by_hour.vis_below`, count) },
+			days: { qnh_mean: row(ctx, bd.qnh_mean, stn.days, `${p}.days.qnh_mean`, num), vis_min: row(ctx, bd.vis_min, stn.days, `${p}.days.vis_min`, num) },
+			recent: { qnh: rec('qnh', num), gust: rec('gust', num), vis: rec('vis', num), sky: rec('sky', strOrNull), base_m: rec('base_m', num) }
+		};
+	}
+	return {
+		vis_cap_m: isNum(x.vis_cap_m) ? x.vis_cap_m : 10_000,
+		hourly: {
+			...(Object.fromEntries(EXTRA_VARS.map((k) => [k, timed(ctx, h[k], M, hx, `${path}.hourly.${k}`)])) as Record<ExtraVar, Matrix>),
+			stats: Object.fromEntries(EXTRA_STATS.map((k) => [k, stat(ctx, hx, stats[k], `${path}.hourly.stats.${k}`)])) as AnalysisExtra['hourly']['stats']
+		},
+		daily: Object.fromEntries(EXTRA_DAILY.map((k) => [k, mat(ctx, day[k], M, D, `${path}.daily.${k}`)])) as AnalysisExtra['daily'],
+		station: own,
+		check: extraCheck(ctx, x.check)
+	};
+}
+
 function alertLog(ctx: Ctx, raw: unknown): AnalysisAlertLog {
 	const a = sub(ctx, raw, 'data.alert_log');
 	return {
@@ -387,6 +445,13 @@ export function analysisData(ctx: Ctx, d: Obj, key: string, generatedAt: number)
 	const ph = sub(ctx, pub.hourly, 'data.published.hourly');
 	const pubLeads = strings(pub.leads).flatMap((l) => lead(l) ?? []);
 	const notes = isObj(d.notes) ? d.notes : {};
+
+	const stn = soft(ctx, 'data.station', () => station(ctx, d.station ?? null), null);
+	const stnAxis = (): { days: number; recent: Axis } | null => {
+		if (!stn) return null;
+		// sumbu yang sama sudah diperiksa di `station`; catatannya tidak diulang
+		return { days: stn.days.dates.length, recent: axis(new Ctx(), sub(ctx, (d.station as Obj).recent, 'data.station.recent').times, 'data.station.recent.times') };
+	};
 
 	return {
 		location_id: str(d.location_id, key),
@@ -466,7 +531,9 @@ export function analysisData(ctx: Ctx, d: Obj, key: string, generatedAt: number)
 			})
 		},
 		verification: soft(ctx, 'data.verification', () => verification(ctx, d.verification ?? null, M), null),
-		station: soft(ctx, 'data.station', () => station(ctx, d.station ?? null), null),
+		station: stn,
+		// payload lama tidak punya blok ini: itu bukan kerusakan
+		extra: d.extra === undefined || d.extra === null ? null : soft(ctx, 'data.extra', () => extra(ctx, d.extra, M, hx, D, stnAxis()), null),
 		alert_log: alertLog(ctx, d.alert_log),
 		notes: { verification: strOrNull(notes.verification), station: strOrNull(notes.station) }
 	};

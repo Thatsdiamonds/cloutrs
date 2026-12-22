@@ -6,7 +6,7 @@ import { buildFixture, MOCK_LOCATIONS } from '../src/lib/api/mock/fixtures';
 import type { AnalysisData, Contingency, WindRose } from '../src/lib/api/types';
 import type { PanelStatus } from '../src/lib/state/panel';
 import {
-	bearing, blockLabel, byTime, capCertainty, divergingStep, edgeLabel, leadBoundary, metarText, neutralStep, niceTicks, noonOf, NOT_BUILT, notBuilt, pValue, rates, roseSectors, sectionStatus, slotLabel, testCount
+	bearing, blockLabel, byTime, capCertainty, divergingStep, edgeLabel, leadBoundary, metarText, neutralStep, niceTicks, noonOf, NOT_BUILT, notBuilt, pValue, rates, roseSectors, sectionStatus, skyMeaning, slotLabel, testCount, visText
 } from '../src/lib/util/analysis';
 import { csvCell, fileName, isoLocal, toCsv } from '../src/lib/util/csv';
 
@@ -103,6 +103,13 @@ describe('perhitungan turunan', () => {
 		expect(capCertainty('Likely')).toBe('kemungkinan besar');
 		expect(capCertainty('Unknown')).toBeNull();
 	});
+	it('awan METAR dan jarak pandang', () => {
+		expect(skyMeaning('FEW018 BKN080')).toBe('sedikit (1–2/8) di 550 m; hampir tertutup (5–7/8) di 2.440 m');
+		expect(skyMeaning('SCT///')).toBe('tersebar (3–4/8), dasar tidak dilaporkan');
+		expect(skyMeaning('NSC')).toBe('tidak ada awan penting');
+		expect(skyMeaning('FEW015CB')).toBe('FEW015CB');
+		expect([visText(null, 10000), visText(10000, 10000), visText(800, 10000)]).toEqual(['–', '≥ 10', '0,8']);
+	});
 	it('arah antara dua koordinat', () => {
 		expect(bearing(0, 0, 1, 0)).toBeCloseTo(0);
 		expect(bearing(0, 0, 0, 1)).toBeCloseTo(90);
@@ -193,6 +200,36 @@ describe('analysis: data simulasi terhadap kontrak', () => {
 		expect(g.value.data.verification).toBeNull();
 		expect(g.value.data.hourly.dew[0]).toHaveLength(g.value.data.hourly.times.length);
 		expect(g.value.data.hourly.dew[0].at(-1)).toBeNull();
+	});
+	it('payload lama tanpa variabel tambahan tetap terbuka tanpa catatan kerusakan', () => {
+		const env = raw('analysis', 'keputih');
+		delete env.data.extra;
+		for (const f of env.data.inventory.forecasts) for (const k of ['pmsl', 'gust', 'vis', 'cape', 'lcc', 'mcc', 'hcc']) delete f.filled[k];
+		for (const k of ['qnh', 'gust', 'vis', 'sky']) delete env.data.inventory.observations.filled[k];
+		const g = analysis(env, 'keputih');
+		expect(g.issues).toEqual([]);
+		expect(g.value.data.extra).toBeNull();
+		expect(g.value.data.inventory.forecasts[0].filled.pmsl, 'belum ada, bukan kosong').toBeNull();
+		expect(g.value.data.inventory.observations!.filled.qnh).toBeNull();
+		expect(g.value.data.station).not.toBeNull();
+	});
+	it('variabel tambahan: CAPE tidak pernah diringkas, model tanpa variabel tetap null', () => {
+		const a = data('keputih');
+		const x = a.extra!;
+		expect(Object.keys(x.hourly.stats)).not.toContain('cape');
+		const aifs = a.model_ids.indexOf('ecmwf_aifs025_single');
+		expect([...x.hourly.gust[aifs], ...x.hourly.cape[aifs], ...x.daily.vis_min[aifs]].every((v) => v === null)).toBe(true);
+		expect(x.station!.recent.sky).toHaveLength(a.station!.recent.times.length);
+		expect(x.check!.rows.every((r) => (r.var === 'vis') === (r.mae_cap !== null))).toBe(true);
+		expect([data('rembang').extra!.station, data('rembang').extra!.check]).toEqual([null, null]);
+	});
+	it('variabel tambahan yang rusak tidak mengosongkan bagian lain', () => {
+		const env = raw('analysis', 'keputih');
+		env.data.extra = 'ngawur';
+		const g = analysis(env, 'keputih');
+		expect(g.issues.length).toBeGreaterThan(0);
+		expect(g.value.data.extra).toBeNull();
+		expect(g.value.data.verification).not.toBeNull();
 	});
 	it('payload lokasi lain ditolak', () => {
 		expect(parseEnvelope(raw('analysis', 'keputih'), 'analysis', 'malang').ok).toBe(false);

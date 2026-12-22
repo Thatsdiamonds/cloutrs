@@ -6,7 +6,7 @@ import { app } from '../../state/app.svelte';
 import { byTime, sourceNames } from '../../util/analysis';
 import { isoLocal } from '../../util/csv';
 import { fmtDayClock, fmtStamp } from '../../util/time';
-import type { Col } from './cols';
+import type { Badge, Col } from './cols';
 
 type Kinds = 'analysis' | 'forecast' | 'compare' | 'scores' | 'history' | 'insights' | 'locations' | 'map' | 'alerts';
 
@@ -41,6 +41,14 @@ export const d = {
 
 /** Kata status untuk suhu dan hujan: hanya lokasi berstasiun yang boleh menyebutnya diverifikasi di sini. */
 export const verifiedWord = (): string => ({ verified: 'diverifikasi', borrowed: 'diukur di stasiun lain', equal: 'tanpa verifikasi di sini' })[app.rainBasis];
+
+/** Tekanan dan jarak pandang punya galat mentah hanya di lokasi berstasiun dengan cukup hari. */
+export const extraBadge = (name: 'pmsl' | 'vis'): Badge => (d.a?.extra?.check?.rows.some((r) => r.var === name && r.mae !== null) ? 'G' : 'BV');
+
+/** Untuk payload yang dibuat sebelum variabel tambahan disimpan. */
+export const NO_EXTRA = 'Tekanan, hembusan, jarak pandang, CAPE, dan awan per lapisan belum ada di pembaruan data ini.';
+/** Mengapa CAPE hanya tampil per model. */
+export const CAPE_NOTE = 'CAPE antarmodel tidak sebanding: penyedia tidak menjelaskan parsel udara yang dipakai tiap model, dan angkanya bisa berbeda beberapa kali lipat pada jam yang sama. Karena itu tidak ada rata-rata, gabungan, atau batas bahayanya.';
 
 export function st(kind: Kinds): PanelStatus {
 	return panelStatus(app[kind].view as ResourceView<GetKind>, app.now);

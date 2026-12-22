@@ -5,6 +5,7 @@
  */
 import type {
 	AnalysisData,
+	AnalysisExtra,
 	AnalysisMethod,
 	AnalysisRun,
 	AnalysisStation,
@@ -15,6 +16,7 @@ import type {
 	Evaluation,
 	EvaluationMetric,
 	EvaluationVerdict,
+	ExtraVar,
 	HourlyStat,
 	Lead,
 	Location,
@@ -113,6 +115,30 @@ const mRh = (s: Site, m: ModelDef, h: number): number => Math.round(truthRh(s, h
 const mWs = (s: Site, m: ModelDef, h: number): number => r1(Math.max(0, truthWs(s, h) + smooth(s.seed + hash(m.id) + 7, h, 5) * 3));
 const mWd = (s: Site, m: ModelDef, h: number): number => Math.round((truthWd(s, h) + smooth(s.seed + hash(m.id) + 11, h, 6) * 40 + 360) % 360);
 const mTcc = (s: Site, m: ModelDef, h: number): number => Math.round(Math.min(100, Math.max(0, truthTcc(s, h) + smooth(s.seed + hash(m.id) + 9, h, 5) * 15)));
+
+/* variabel tambahan: tidak semua model punya semuanya, sama seperti sumber aslinya */
+const NO_VAR: Partial<Record<ExtraVar, string[]>> = {
+	gust: ['ecmwf_aifs025_single'],
+	cape: ['ecmwf_aifs025_single'],
+	vis: ['icon_global', 'meteofrance_arpege_world', 'ecmwf_aifs025_single']
+};
+const VIS_CAP = 10_000;
+const truthPmsl = (s: Site, h: number): number => 1010 + 1.6 * Math.cos(((localHour(h) - 9.5) / 12) * 2 * Math.PI) + smooth(s.seed + 401, h, 60) * 2;
+/** pagi berkabut tipis, siang jernih */
+const truthVis = (s: Site, h: number): number => Math.max(800, 12_000 - 7000 * Math.max(0, Math.cos(((localHour(h) - 5) / 24) * 2 * Math.PI)) + smooth(s.seed + 402, h, 5) * 3000);
+const obsQnh = (s: Site, h: number): number => Math.floor(truthPmsl(s, h));
+const obsVis = (s: Site, h: number): number => Math.min(VIS_CAP, Math.round(truthVis(s, h) / 1000) * 1000);
+const pct100 = (x: number): number => Math.round(Math.min(100, Math.max(0, x)));
+const X_VALUE: Record<ExtraVar, (s: Site, m: ModelDef, h: number) => number> = {
+	pmsl: (s, m, h) => r1(truthPmsl(s, h) + smooth(s.seed + hash(m.id) + 21, h, 9) * 0.8),
+	gust: (s, m, h) => r1(mWs(s, m, h) * 1.7 + 4),
+	vis: (s, m, h) => Math.round((truthVis(s, h) + 9000 + smooth(s.seed + hash(m.id) + 22, h, 6) * 6000) / 20) * 20,
+	cape: (s, m, h) => Math.round(Math.max(0, (900 + 700 * Math.sin(((localHour(h) - 9) / 24) * 2 * Math.PI)) * (0.4 + (hash(m.id) % 5) * 0.6)) / 10) * 10,
+	lcc: (s, m, h) => pct100(mTcc(s, m, h) * 0.5 + smooth(s.seed + hash(m.id) + 23, h, 6) * 30),
+	mcc: (s, m, h) => pct100(mTcc(s, m, h) * 0.6 + smooth(s.seed + hash(m.id) + 24, h, 6) * 35),
+	hcc: (s, m, h) => pct100(mTcc(s, m, h) * 1.1 + smooth(s.seed + hash(m.id) + 25, h, 6) * 20)
+};
+const xValue = (k: ExtraVar, s: Site, m: ModelDef, h: number): N => (NO_VAR[k]?.includes(m.id) ? null : X_VALUE[k](s, m, h));
 
 /** prakiraan lampau menurut jaraknya: makin jauh, makin menyimpang */
 const pastT = (s: Site, m: ModelDef, h: number, li: number): number => modelT(s, m, h) + li * 0.35 * smooth(s.seed + hash(m.id) + 200 + li, h, 7);
@@ -517,6 +543,49 @@ function stationOf(loc: Location, h0: number, day0: number): AnalysisStation | n
 	};
 }
 
+/* ---------- variabel tambahan ---------- */
+
+const SKY = ['FEW018', 'SCT020 BKN100', 'BKN016', 'NSC', 'FEW015CB SCT018'];
+
+function extraStation(s: Site, station: AnalysisStation): NonNullable<AnalysisExtra['station']> {
+	const from = station.from / H;
+	const hours = Array.from({ length: station.to / H - from + 1 }, (_, i) => from + i).filter((h) => obsReport(s, h));
+	const byHour = Array.from({ length: 24 }, (_, k) => hours.filter((h) => localHour(h) === k));
+	const perDay = (f: (hs: number[]) => number): N[] => station.days.dates.map((d, i) => (station.days.n_reports[i] >= METHOD.min_reports_day ? f(hours.filter((h) => isoDay(h * H) === d)) : null));
+	const recent = station.recent.times.map((t) => t / H);
+	const sky = recent.map((h) => SKY[Math.floor(rnd(s.seed + 137, h) * SKY.length)]);
+	const base = (x: string): N => {
+		const feet = [...x.matchAll(/[A-Z](\d{3})/g)].map((m) => Number(m[1]) * 100);
+		return feet.length ? Math.round(Math.min(...feet) * 0.3048) : null;
+	};
+	return {
+		by_hour: { qnh_mean: byHour.map((x) => meanOr(x.map((h) => obsQnh(s, h)), r1)), vis_n: byHour.map((x) => x.length), vis_below: byHour.map((x) => x.filter((h) => obsVis(s, h) < VIS_CAP).length) },
+		days: { qnh_mean: perDay((x) => r1(mean(x.map((h) => obsQnh(s, h))))), vis_min: perDay((x) => Math.min(...x.map((h) => obsVis(s, h)))) },
+		recent: { qnh: recent.map((h) => obsQnh(s, h)), gust: recent.map((h) => (rnd(s.seed + 138, h) < 0.03 ? 46.3 : null)), vis: recent.map((h) => obsVis(s, h)), sky, base_m: sky.map(base) }
+	};
+}
+
+function extraCheck(s: Site, station: AnalysisStation, day0: number): NonNullable<AnalysisExtra['check']> {
+	const from = day0 / H - ARCHIVE_DAYS * 24 + 1;
+	const hours = Array.from({ length: ARCHIVE_DAYS * 24 }, (_, i) => from + i).filter((h) => obsReport(s, h));
+	const n_days = new Set(hours.map((h) => isoDay(h * H))).size;
+	const rows: NonNullable<AnalysisExtra['check']>['rows'] = [];
+	for (const name of ['pmsl', 'vis'] as const)
+		LEADS.forEach((lead, li) => {
+			for (const m of MOCK_MODELS) {
+				if (NO_VAR[name]?.includes(m.id) || (name === 'vis' && li > 0 && !m.id.startsWith('ukmo'))) continue;
+				const wobble = (h: number): number => li * smooth(s.seed + hash(m.id) + 210 + li, h, 7);
+				const err = hours.map((h) => (name === 'pmsl' ? X_VALUE.pmsl(s, m, h) + wobble(h) * 0.4 - obsQnh(s, h) : Math.min(VIS_CAP, X_VALUE.vis(s, m, h) + wobble(h) * 500) - obsVis(s, h)));
+				const round = name === 'pmsl' ? r2 : Math.round;
+				rows.push({
+					var: name, lead, id: m.id, n_hours: hours.length, n_days, bias: round(mean(err)), mae: round(mean(err.map(Math.abs))),
+					n_below: name === 'vis' ? hours.filter((h) => obsVis(s, h) < VIS_CAP).length : null, mae_cap: name === 'vis' ? Math.round(mean(hours.map((h) => VIS_CAP - obsVis(s, h)))) : null
+				});
+			}
+		});
+	return { station: station.icao, elevation_m: 3, from: hours[0] * H, to: hours[hours.length - 1] * H, min_days: 14, rows };
+}
+
 /* ---------- payload ---------- */
 
 export function analysis(loc: Location, o: FixtureOptions): AnalysisData {
@@ -589,6 +658,28 @@ export function analysis(loc: Location, o: FixtureOptions): AnalysisData {
 	});
 	if (loc.adm4 !== null && !o.bmkgDown) runs.push({ source: 'bmkg', issued_at: (h0 - 5) * H, issued_est: false, fetched_at: h0 * H, n_values: 24 });
 
+	const extraRows = (k: ExtraVar): Matrix => MOCK_MODELS.map((m) => hours.map((h) => xValue(k, s, m, h)));
+	const extraDay = (k: ExtraVar, f: (v: number[]) => number): Matrix => MOCK_MODELS.map((m) => dayHours.map((hs) => meanOr(NO_VAR[k]?.includes(m.id) ? [] : [f(present(hs.map((h) => xValue(k, s, m, h))))], k === 'pmsl' || k === 'gust' ? r1 : Math.round)));
+	const [pmsl, gust, vis, cape, lcc, mcc, hcc] = (['pmsl', 'gust', 'vis', 'cape', 'lcc', 'mcc', 'hcc'] as const).map(extraRows);
+	const low = (v: number[]): number => Math.min(...v);
+	const high = (v: number[]): number => Math.max(...v);
+	const extra: AnalysisExtra = {
+		vis_cap_m: VIS_CAP,
+		hourly: { pmsl, gust, vis, cape, lcc, mcc, hcc, stats: { pmsl: stat(pmsl, r1), gust: stat(gust, r1), vis: stat(vis, Math.round), lcc: stat(lcc, Math.round), mcc: stat(mcc, Math.round), hcc: stat(hcc, Math.round) } },
+		daily: {
+			pmsl_mean: extraDay('pmsl', mean), gust_max: extraDay('gust', high), vis_min: extraDay('vis', low), cape_max: extraDay('cape', high),
+			lcc_mean: extraDay('lcc', mean), mcc_mean: extraDay('mcc', mean), hcc_mean: extraDay('hcc', mean)
+		},
+		station: station ? extraStation(s, station) : null,
+		check: station ? extraCheck(s, station, day0) : null
+	};
+	/** baris terisi: arsip tidak punya awan per lapisan, dan jarak pandangnya hanya UKMO selain pada d0 */
+	const extraFilled = (m: ModelDef, n: number, archive: boolean, lead: Lead): Record<ExtraVar, N> => {
+		const has = (k: ExtraVar): number => (NO_VAR[k]?.includes(m.id) ? 0 : n);
+		const cloud = archive ? 0 : n;
+		return { pmsl: n, gust: has('gust'), vis: archive && lead !== 'd0' && !m.id.startsWith('ukmo') ? 0 : has('vis'), cape: has('cape'), lcc: cloud, mcc: cloud, hcc: cloud };
+	};
+
 	const nObs = station ? station.n_reports : 0;
 	const probAt = (h: number, li: number): N => ((h - li * 24) * H >= RAIN_DEFINITION_SINCE ? r2(rainProbBlock(s, w, blockStart(h - 1))) : null);
 
@@ -607,12 +698,12 @@ export function analysis(loc: Location, o: FixtureOptions): AnalysisData {
 					const old = ARCHIVE_DAYS * 24;
 					const fresh = lead === 'd0' ? 36 : 24;
 					return [
-						{ source: m.id, lead, origin: 'live' as const, rows: fresh, from: (h0 - 12) * H, to: (h0 + fresh - 12) * H, filled: { t: fresh, rh: fresh, precip: fresh, ws: fresh, wd: fresh, tcc: fresh, rain: 0 } },
-						{ source: m.id, lead, origin: 'backfill' as const, rows: old, from: day0 - old * H, to: (h0 - 13) * H, filled: { t: old, rh: 0, precip: old, ws: 0, wd: 0, tcc: 0, rain: 0 } }
+						{ source: m.id, lead, origin: 'live' as const, rows: fresh, from: (h0 - 12) * H, to: (h0 + fresh - 12) * H, filled: { t: fresh, rh: fresh, precip: fresh, ws: fresh, wd: fresh, tcc: fresh, rain: 0, ...extraFilled(m, fresh, false, lead) } },
+						{ source: m.id, lead, origin: 'backfill' as const, rows: old, from: day0 - old * H, to: (h0 - 13) * H, filled: { t: old, rh: 0, precip: old, ws: 0, wd: 0, tcc: 0, rain: 0, ...extraFilled(m, old, true, lead) } }
 					];
 				})
 			),
-			observations: station ? { station: station.icao, rows: nObs, from: station.from, to: station.to, filled: { t: nObs, rh: nObs, ws: nObs, wd: Math.round(nObs * 0.92), wx: Math.round(nObs * 0.33) } } : null
+			observations: station ? { station: station.icao, rows: nObs, from: station.from, to: station.to, filled: { t: nObs, rh: nObs, ws: nObs, wd: Math.round(nObs * 0.92), wx: Math.round(nObs * 0.33), qnh: nObs, gust: Math.round(nObs * 0.003), vis: nObs, sky: nObs } } : null
 		},
 		hourly: {
 			times: hours.map((h) => h * H),
@@ -710,6 +801,7 @@ export function analysis(loc: Location, o: FixtureOptions): AnalysisData {
 		},
 		verification,
 		station,
+		extra,
 		alert_log: {
 			since: o.alertsDown ? null : day0 - 20 * 86400,
 			items: o.alertsDown || loc.id !== 'keputih'

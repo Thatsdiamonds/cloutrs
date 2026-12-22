@@ -1,16 +1,16 @@
 <!-- Bagian 16 dan 17: pola harian stasiun dan riwayat harian. -->
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import type { AnalysisStation, HistoryDay, N } from '../../api/types';
+	import type { AnalysisExtra, AnalysisStation, HistoryDay, N } from '../../api/types';
 	import { app } from '../../state/app.svelte';
-	import { clockLabel, metarText } from '../../util/analysis';
+	import { clockLabel, LEAD_LABEL, metarText, skyMeaning, visText } from '../../util/analysis';
 	import { num, pct } from '../../util/format';
 	import { compass, fmtIsoDate, fmtStamp } from '../../util/time';
 	import { mergeSearch } from '../../util/urlstate';
 	import LineChart from '../LineChart.svelte';
 	import Bagian from './Bagian.svelte';
-	import type { Col } from './cols';
-	import { d, retry, st, timeCol } from './data.svelte';
+	import { sourceLook, type Col } from './cols';
+	import { d, NO_EXTRA, retry, st, timeCol } from './data.svelte';
 	import DataTable from './DataTable.svelte';
 	import Harian from './Harian.svelte';
 	import Kunci from './Kunci.svelte';
@@ -38,7 +38,12 @@
 		const n = s?.by_hour.n_days[h] ?? 0;
 		return s && n > 0 ? s.by_hour[k][h] / n : null;
 	};
-	const HOUR: Array<Col<number>> = [
+	const x = $derived(a?.extra?.station ?? null);
+	const cap = $derived(a?.extra?.vis_cap_m ?? 10_000);
+	/** porsi laporan yang jarak pandangnya di bawah batas METAR */
+	const hazy = (h: number): N => (x && x.by_hour.vis_n[h] > 0 ? x.by_hour.vis_below[h] / x.by_hour.vis_n[h] : null);
+	const toKm = (m: N): N => (m === null ? null : m / 1000);
+	const HOUR = $derived<Array<Col<number>>>([
 		{ id: 'h', head: 'Jam WIB', title: 'Laporan dari jam itu sampai menit 59', value: clockLabel },
 		{ id: 'nr', head: 'n laporan', digits: 0, value: at('n_reports') },
 		{ id: 'nd', head: 'n hari', digits: 0, value: at('n_days') },
@@ -50,8 +55,14 @@
 		{ id: 'r', head: 'hujan', group: 'Hari dengan laporan', digits: 0, value: at('rain_days') },
 		{ id: 'rp', head: 'porsi', group: 'Hari dengan laporan', value: part('rain_days'), text: (h) => pct(part('rain_days')(h)) },
 		{ id: 'g', head: 'guntur', group: 'Hari dengan laporan', digits: 0, value: at('thunder_days') },
-		{ id: 'gp', head: 'porsi ', group: 'Hari dengan laporan', value: part('thunder_days'), text: (h) => pct(part('thunder_days')(h)) }
-	];
+		{ id: 'gp', head: 'porsi ', group: 'Hari dengan laporan', value: part('thunder_days'), text: (h) => pct(part('thunder_days')(h)) },
+		...(x
+			? ([
+					{ id: 'q', head: 'tekanan', unit: 'hPa', title: 'Rata-rata QNH', value: (h) => x.by_hour.qnh_mean[h] },
+					{ id: 'v', head: 'jarak pandang < 10 km', title: 'Porsi laporan', value: hazy, text: (h) => pct(hazy(h)) }
+				] satisfies Array<Col<number>>)
+			: [])
+	]);
 	const month = (x: string): string => fmtIsoDate(`${x}-01`, true).replace(/^.*?\d+ /, '');
 	type Day = number;
 	const dayRows = $derived(s ? s.days.dates.map((_, i) => i).reverse() : []);
@@ -65,7 +76,13 @@
 					{ id: 'rh', head: 'RH', unit: '%', digits: 0, value: (i) => s.days.rh_mean[i] },
 					{ id: 'ws', head: 'angin maks', unit: 'km/jam', value: (i) => s.days.ws_max[i] },
 					{ id: 'r', head: 'laporan hujan', digits: 0, value: (i) => s.days.rain_reports[i] },
-					{ id: 'g', head: 'laporan guntur', digits: 0, value: (i) => s.days.thunder_reports[i] }
+					{ id: 'g', head: 'laporan guntur', digits: 0, value: (i) => s.days.thunder_reports[i] },
+					...(x
+						? ([
+								{ id: 'q', head: 'tekanan', unit: 'hPa', title: 'Rata-rata QNH', value: (i) => x.days.qnh_mean[i] },
+								{ id: 'v', head: 'jarak pandang min', unit: 'km', value: (i) => toKm(x.days.vis_min[i]), text: (i) => visText(x.days.vis_min[i], cap) }
+							] satisfies Array<Col<Day>>)
+						: [])
 				]
 			: []
 	);
@@ -82,10 +99,41 @@
 					{ id: 'wd', head: 'dari', unit: '°', value: (i) => s.recent.wd[i], text: (i) => (s.recent.wd[i] === null ? '–' : `${num(s.recent.wd[i], 0)} ${compass(s.recent.wd[i])}`) },
 					{ id: 'wx', head: 'kode', left: true, value: (i) => s.recent.wx[i] },
 					{ id: 'wa', head: 'arti', left: true, value: (i) => (s.recent.wx[i] ? metarText(s.recent.wx[i] as string) : null) },
-					{ id: 'r', head: 'hujan', value: (i) => s.recent.rain[i], text: (i) => ['tidak', 'ya'][s.recent.rain[i] ?? -1] ?? '–' }
+					{ id: 'r', head: 'hujan', value: (i) => s.recent.rain[i], text: (i) => ['tidak', 'ya'][s.recent.rain[i] ?? -1] ?? '–' },
+					...(x
+						? ([
+								{ id: 'q', head: 'tekanan', unit: 'hPa', digits: 0, value: (i) => x.recent.qnh[i] },
+								{ id: 'gu', head: 'hembusan', unit: 'km/jam', title: 'Kosong = tidak dilaporkan, bukan nol', value: (i) => x.recent.gust[i] },
+								{ id: 'v', head: 'jarak pandang', unit: 'km', value: (i) => toKm(x.recent.vis[i]), text: (i) => visText(x.recent.vis[i], cap) },
+								{ id: 'sk', head: 'awan', left: true, value: (i) => x.recent.sky[i] },
+								{ id: 'sm', head: 'arti awan', left: true, value: (i) => (x.recent.sky[i] ? skyMeaning(x.recent.sky[i] as string) : null) },
+								{ id: 'cb', head: 'dasar awan terendah', unit: 'm', digits: 0, value: (i) => x.recent.base_m[i] }
+							] satisfies Array<Col<number>>)
+						: [])
 				]
 			: []
 	);
+
+	/* ---------- galat mentah ---------- */
+	const check = $derived(a?.extra?.check ?? null);
+	type Check = NonNullable<AnalysisExtra['check']>['rows'][number];
+	const lead: Col<Check> = { id: 'l', head: 'jarak', left: true, value: (r) => r.lead, text: (r) => LEAD_LABEL[r.lead] };
+	const who: Col<Check> = { id: 's', head: 'Model', left: true, value: (r) => sourceLook(r.id, d.name(r.id)).short };
+	const nn: Array<Col<Check>> = [
+		{ id: 'nh', head: 'n jam', digits: 0, value: (r) => r.n_hours },
+		{ id: 'nd', head: 'n hari', digits: 0, value: (r) => r.n_days }
+	];
+	const P_CHECK: Array<Col<Check>> = [lead, who, { id: 'b', head: 'bias', unit: 'hPa', digits: 2, title: 'Model dikurangi stasiun', value: (r) => r.bias }, { id: 'm', head: 'MAE', unit: 'hPa', digits: 2, value: (r) => r.mae }, ...nn];
+	const V_CHECK: Array<Col<Check>> = [
+		lead,
+		who,
+		{ id: 'b', head: 'bias', unit: 'km', digits: 2, title: 'Model dikurangi stasiun, sesudah model dipotong di 10 km', value: (r) => toKm(r.bias) },
+		{ id: 'm', head: 'MAE', unit: 'km', digits: 2, value: (r) => toKm(r.mae) },
+		{ id: 'c', head: 'MAE tebakan "selalu ≥ 10 km"', unit: 'km', digits: 2, value: (r) => toKm(r.mae_cap) },
+		{ id: 'nb', head: 'n jam < 10 km', digits: 0, value: (r) => r.n_below },
+		...nn
+	];
+	const rowsOf = (name: Check['var']): Check[] => check?.rows.filter((r) => r.var === name) ?? [];
 
 	/* ---------- riwayat ---------- */
 	const h = $derived(d.h);
@@ -136,6 +184,16 @@
 				<h3>Kecepatan angin per jam <small>km/jam</small></h3>
 				<XYChart title="Kecepatan angin stasiun per jam" unit="km/jam" height={140} zeroBased {labels} series={[{ id: 'ws', label: 'angin', color: '--ink', width: 2, values: s.by_hour.ws_mean }]} />
 			</div>
+			{#if x}
+				<div>
+					<h3>Tekanan per jam <small>hPa, rata-rata QNH</small></h3>
+					<XYChart title="Tekanan stasiun per jam" unit="hPa" height={140} {labels} series={[{ id: 'q', label: 'QNH', color: '--ink', width: 2, values: x.by_hour.qnh_mean }]} />
+				</div>
+				<div>
+					<h3>Jarak pandang di bawah 10 km <small>porsi laporan per jam</small></h3>
+					<XYChart title="Porsi laporan dengan jarak pandang di bawah 10 km per jam" percent height={140} {labels} series={[{ id: 'v', label: '< 10 km', color: '--s1', mark: 'bars', values: hours.map(hazy) }]} extra={(i) => `n = ${x.by_hour.vis_n[i]} laporan`} />
+				</div>
+			{/if}
 		</div>
 		<DataTable title="Pola per jam" file="stasiun-per-jam" cols={HOUR} rows={hours} max={300} />
 		<div class="dua">
@@ -170,7 +228,20 @@
 		</div>
 		<Harian title="Suhu terendah dan tertinggi per hari" sub="°C" dates={s.days.dates} unit="°C" digits={0} series={[{ id: 'hi', label: 'Tertinggi', color: '--s2', values: s.days.t_max, width: 2 }, { id: 'lo', label: 'Terendah', color: '--s1', values: s.days.t_min, width: 2 }]} />
 		<DataTable title="Tiap hari, paling banyak 90 hari terakhir" file="stasiun-per-hari" cols={DAY} rows={dayRows} max={300} note="– = laporan hari itu kurang dari {a?.method.min_reports_day ?? 20}." />
-		<DataTable title="Laporan 48 jam terakhir" file="stasiun-laporan" cols={RECENT} rows={recent} max={300} note="Suhu dibulatkan ke 1 °C oleh pelapornya." />
+		<DataTable title="Laporan 48 jam terakhir" file="stasiun-laporan" cols={RECENT} rows={recent} max={300} note="Suhu dibulatkan ke 1 °C oleh pelapornya.{x ? ' Jarak pandang ≥ 10 = 10 km atau lebih. Hembusan hanya ditulis bila dilaporkan. Dasar awan dihitung dari permukaan lapangan terbang.' : ''}" />
+		{#if check}
+			<div>
+				<h3>Galat mentah model terhadap stasiun: tekanan dan jarak pandang <small>{fmtStamp(check.from, off)} – {fmtStamp(check.to, off)}, laporan pada jam bulat</small></h3>
+				<p class="teks">Prakiraan dibandingkan apa adanya, tanpa koreksi yang disetel dari data ini. Angka ini tidak dipakai untuk bobot, gabungan, atau keyakinan. Galat tampil sesudah ada {check.min_days} hari.</p>
+			</div>
+			<div class="dua">
+				<DataTable title="Tekanan permukaan laut" file="galat-tekanan" badge="G" cols={P_CHECK} rows={rowsOf('pmsl')} max={420} note="Stasiun melaporkan QNH, bukan tepat tekanan permukaan laut; pada ketinggian {check.elevation_m === null ? 'yang belum diketahui, selisihnya tidak bisa disebut' : `${num(check.elevation_m, 0)} m (daftar stasiun IEM) selisihnya kecil, kira-kira kurang dari 0,2 hPa`}. QNH dibulatkan ke bawah ke 1 hPa, jadi bias sekitar +0,5 hPa bisa berasal dari pembulatan itu saja." />
+				<DataTable title="Jarak pandang" file="galat-jarak-pandang" badge="G" cols={V_CHECK} rows={rowsOf('vis')} max={420} note="Nilai model dipotong di 10 km karena METAR berhenti di sana. Model baru menambah informasi bila MAE-nya lebih kecil daripada tebakan &quot;selalu ≥ 10 km&quot;." />
+			</div>
+			<p class="catatan">Hembusan tidak bisa diverifikasi: stasiun hanya menyebutnya sesekali, dan laporan tanpa hembusan bukan berarti nol. CAPE tidak diukur stasiun. Awan per lapisan belum dibandingkan.</p>
+		{:else if !a?.extra}
+			<p class="catatan">{NO_EXTRA}</p>
+		{/if}
 		<p class="catatan">{NOT_REPORTED} Pola di atas hanya mencakup periode yang disebut di kepala bagian.</p>
 	{/if}
 </Bagian>

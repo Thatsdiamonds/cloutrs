@@ -1,6 +1,6 @@
 <!-- Bagian 4 dan 5: grafik bertumpuk per variabel dan tabel jam per jam. -->
 <script lang="ts">
-	import type { CompareSeries, HourlyStatKey, N } from '../../api/types';
+	import type { CompareSeries, ExtraVar, HourlyStat, HourlyStatKey, N } from '../../api/types';
 	import { rainProb, VALIDATION } from '../../copy';
 	import { app } from '../../state/app.svelte';
 	import { leadBoundary } from '../../util/analysis';
@@ -12,7 +12,7 @@
 	import WindStrip from '../WindStrip.svelte';
 	import Bagian from './Bagian.svelte';
 	import { sourceLook, type Col } from './cols';
-	import { align, d, retry, st, timeCol, verifiedWord } from './data.svelte';
+	import { align, CAPE_NOTE, d, extraBadge, NO_EXTRA, retry, st, timeCol, verifiedWord } from './data.svelte';
 	import DataTable from './DataTable.svelte';
 	import Legenda from './Legenda.svelte';
 	import Perlu from './Perlu.svelte';
@@ -58,6 +58,27 @@
 		const k = sourceLook(id, d.name(id));
 		return { id, label: k.short, color: k.color, values: align(a.hourly.times, m[a.model_ids.indexOf(id)], times), width: 1.25 };
 	}) : []);
+	/* ---------- variabel tambahan: tanpa gabungan, jadi hanya model dan stasiun ---------- */
+	const x = $derived(a?.extra ?? null);
+	const km = (v: N[]): N[] => v.map((m) => (m === null ? null : m / 1000));
+	const same = (v: N[]): N[] => v;
+	function extraSeries(key: ExtraVar, own?: 'qnh' | 'gust' | 'vis'): ChartSeries[] {
+		if (!x) return [];
+		const conv = key === 'vis' ? km : same;
+		const out = derivedSeries(x.hourly[key].map(conv)).filter((s) => s.values.some((v) => v !== null));
+		const stn = own && on('obs') && a?.station && x.station ? align(a.station.recent.times, conv(x.station.recent[own]), times) : [];
+		if (stn.some((v) => v !== null)) out.push({ id: 'obs', label: 'Stasiun', color: '--ink', values: stn, mark: 'points', hollow: true });
+		return out;
+	}
+	function extraBand(key: Exclude<ExtraVar, 'cape'>) {
+		const s = x?.hourly.stats[key];
+		const conv = key === 'vis' ? km : same;
+		return s && a ? { lo: align(a.hourly.times, conv(s.min), times), hi: align(a.hourly.times, conv(s.max), times) } : null;
+	}
+	const gustSeen = $derived(x?.station?.recent.gust.some((v) => v !== null) ?? false);
+	const without = (key: ExtraVar): string => (x && a ? a.model_ids.filter((_, k) => x.hourly[key][k].every((v) => v === null)).map((id) => sourceLook(id, d.name(id)).short).join(', ') : '');
+	const lacking = (key: ExtraVar): string => (without(key) ? `Tidak disediakan ${without(key)}. ` : '');
+
 	/** gabungan ± sebaran berbobot sesudah koreksi bias; hanya ada untuk jam yang belum lewat */
 	const spreadBand = $derived.by(() => {
 		if (!f) return null;
@@ -120,6 +141,21 @@
 	const T = $derived(`Suhu, °C [${verifiedWord()}]`);
 	const R = $derived(`Hujan [ada/tidaknya ${verifiedWord()}]`);
 	const X = 'Kelembapan, angin, awan, turunan [belum diverifikasi]';
+	const XG = 'Tekanan, hembusan, jarak pandang, awan per lapisan [belum diverifikasi]';
+	const XM = 'Rata-rata antarmodel, nilai mentah';
+	const xs = (k: Exclude<ExtraVar, 'cape'>, m: keyof HourlyStat = 'mean') => (h: Hour): N => x?.hourly.stats[k][m][h.a] ?? null;
+	const EXTRA_COLS = $derived<Array<Col<Hour>>>(
+		x
+			? [
+					{ id: 'pmsl', head: 'tekanan', unit: 'hPa', group: XG, title: `${XM}, permukaan laut`, value: xs('pmsl') },
+					{ id: 'gust', head: 'hembusan', unit: 'km/jam', group: XG, title: `${XM}; tertinggi selama jam itu`, value: xs('gust') },
+					{ id: 'vis', head: 'jarak pandang', unit: 'km', group: XG, title: `${XM}, dari sebagian model saja`, value: (h) => (xs('vis')(h) === null ? null : (xs('vis')(h) as number) / 1000) },
+					{ id: 'lcc', head: 'awan rendah', unit: '%', group: XG, title: `${XM}; sampai 3 km`, value: xs('lcc'), digits: 0 },
+					{ id: 'mcc', head: 'menengah', unit: '%', group: XG, title: `${XM}; 3–8 km`, value: xs('mcc'), digits: 0 },
+					{ id: 'hcc', head: 'tinggi', unit: '%', group: XG, title: `${XM}; di atas 8 km`, value: xs('hcc'), digits: 0 }
+				]
+			: []
+	);
 	const HOURLY = $derived<Array<Col<Hour>>>([
 		timeCol((h) => h.t),
 		{ id: 't', head: 'Gabungan', group: T, value: fv('t'), tone: () => 'strong' },
@@ -139,11 +175,12 @@
 		{ id: 'wd', head: 'dari', unit: '°', group: X, value: fv('wd'), text: (h) => (fv('wd')(h) === null ? '–' : `${num(fv('wd')(h), 0)} ${compass(fv('wd')(h))}`) },
 		{ id: 'agr', head: 'sepakat arah', unit: '0–1', group: X, value: (h) => a?.hourly.wind.dir_agreement[h.a] ?? null, digits: 2 },
 		{ id: 'tcc', head: 'awan', unit: '%', group: X, value: fv('tcc'), digits: 0 },
+		...EXTRA_COLS,
 		{ id: 'conf', head: 'keyakinan', group: 'Eksperimental', value: (h) => f?.hourly.confidence[h.f] ?? null, digits: 2 },
 		{ id: 'pl', head: 'parameter', group: 'Eksperimental', title: 'Parameter gabungan yang dipakai jam itu', value: (h) => (a?.hourly.param_lead[h.a] ? `d${a.hourly.param_lead[h.a]}` : null) }
 	]);
 
-	type Pick = Field | 't_corrected' | 'dew' | 'heat';
+	type Pick = Field | 't_corrected' | 'dew' | 'heat' | ExtraVar;
 	const PICKS: Array<{ id: Pick; label: string; unit: string; digits: 0 | 1 | 2; ok: boolean }> = [
 		{ id: 't', label: 'Suhu', unit: '°C', digits: 1, ok: true },
 		{ id: 't_corrected', label: 'Suhu sesudah koreksi bias', unit: '°C', digits: 1, ok: true },
@@ -153,8 +190,17 @@
 		{ id: 'heat', label: 'Indeks panas', unit: '°C', digits: 1, ok: false },
 		{ id: 'ws', label: 'Kecepatan angin', unit: 'km/jam', digits: 1, ok: false },
 		{ id: 'wd', label: 'Arah asal angin', unit: '°', digits: 0, ok: false },
-		{ id: 'tcc', label: 'Tutupan awan', unit: '%', digits: 0, ok: false }
+		{ id: 'tcc', label: 'Tutupan awan', unit: '%', digits: 0, ok: false },
+		{ id: 'pmsl', label: 'Tekanan permukaan laut', unit: 'hPa', digits: 1, ok: false },
+		{ id: 'gust', label: 'Hembusan angin', unit: 'km/jam', digits: 1, ok: false },
+		{ id: 'vis', label: 'Jarak pandang', unit: 'km', digits: 1, ok: false },
+		{ id: 'cape', label: 'CAPE', unit: 'J/kg', digits: 0, ok: false },
+		{ id: 'lcc', label: 'Awan rendah', unit: '%', digits: 0, ok: false },
+		{ id: 'mcc', label: 'Awan menengah', unit: '%', digits: 0, ok: false },
+		{ id: 'hcc', label: 'Awan tinggi', unit: '%', digits: 0, ok: false }
 	];
+	const EXTRA_IDS: readonly string[] = ['pmsl', 'gust', 'vis', 'cape', 'lcc', 'mcc', 'hcc'];
+	const isExtra = (id: Pick): id is ExtraVar => EXTRA_IDS.includes(id);
 	let pickId = $state<Pick>('t');
 	const pick = $derived(PICKS.find((p) => p.id === pickId) ?? PICKS[0]);
 	const PER_MODEL = $derived.by<Array<Col<Hour>>>(() => {
@@ -163,6 +209,18 @@
 		if (id === 't_corrected' || id === 'dew' || id === 'heat') {
 			const m = a?.hourly[id] ?? null;
 			return [timeCol((h) => h.t), ...models.map((s) => col(s, (h) => m?.[a?.model_ids.indexOf(s.id) ?? -1]?.[h.a] ?? null))];
+		}
+		if (isExtra(id)) {
+			const scale = id === 'vis' ? 1000 : 1;
+			const m = x?.hourly[id];
+			const own = id === 'pmsl' ? 'qnh' : id === 'gust' || id === 'vis' ? id : null;
+			const stn = own && a?.station && x?.station ? align(a.station.recent.times, x.station.recent[own], times) : null;
+			const div = (v: N | undefined): N => (v === null || v === undefined ? null : v / scale);
+			return [
+				timeCol((h) => h.t),
+				...models.map((s) => col(s, (h) => div(m?.[a?.model_ids.indexOf(s.id) ?? -1]?.[h.a]))),
+				...(stn && obs ? [col(obs, (h) => div(stn[h.c]))] : [])
+			];
 		}
 		return [timeCol((h) => h.t), ...(c?.series ?? []).map((s) => col(s, (h) => s[id][h.c]))];
 	});
@@ -209,6 +267,17 @@
 				<WindStrip rows={windRows} {marks} focusId={null} primary={false} />
 			</div>
 			<SyncChart title="Tutupan awan" unit="%" badge="BV" {times} series={series('tcc')} band={band('tcc')} digits={0} yRange={[0, 100]} {boundary} />
+			{#if x}
+				<SyncChart title="Awan rendah" unit="%" badge="BV" {times} series={extraSeries('lcc')} band={extraBand('lcc')} digits={0} yRange={[0, 100]} {boundary} note="Sampai 3 km di atas permukaan." />
+				<SyncChart title="Awan menengah" unit="%" badge="BV" {times} series={extraSeries('mcc')} band={extraBand('mcc')} digits={0} yRange={[0, 100]} {boundary} note="Antara 3 dan 8 km." />
+				<SyncChart title="Awan tinggi" unit="%" badge="BV" {times} series={extraSeries('hcc')} band={extraBand('hcc')} digits={0} yRange={[0, 100]} {boundary} note="Di atas 8 km." />
+				<SyncChart title="Tekanan permukaan laut" unit="hPa" badge={extraBadge('pmsl')} {times} series={extraSeries('pmsl', 'qnh')} band={extraBand('pmsl')} {boundary} note={a?.station ? 'Titik stasiun = QNH, dibulatkan ke bawah ke 1 hPa.' : undefined} />
+				<SyncChart title="Hembusan angin" unit="km/jam" badge="BV" {times} series={extraSeries('gust', 'gust')} band={extraBand('gust')} zeroBased {boundary} note="{lacking('gust')}Hembusan tertinggi selama jam itu.{a?.station ? ` ${gustSeen ? 'Titik = laporan stasiun yang menyebut hembusan' : 'Stasiun tidak melaporkan hembusan dalam 48 jam terakhir'}; tanpa laporan bukan berarti nol.` : ''}" />
+				<SyncChart title="Jarak pandang" unit="km" badge={extraBadge('vis')} {times} series={extraSeries('vis', 'vis')} band={extraBand('vis')} zeroBased {boundary} note="{lacking('vis')}{a?.station ? `Titik stasiun di ${num(x.vis_cap_m / 1000, 0)} km berarti ${num(x.vis_cap_m / 1000, 0)} km atau lebih.` : ''}" />
+				<SyncChart title="CAPE per model" unit="J/kg" badge="BV" {times} series={extraSeries('cape')} digits={0} zeroBased {boundary} note="{lacking('cape')}{CAPE_NOTE}" />
+			{:else if a}
+				<p class="catatan">{NO_EXTRA}</p>
+			{/if}
 			{#if f?.hourly.confidence.some((v) => v !== null)}
 				<SyncChart title="Keyakinan" unit="0–1" badge="E" {times} series={fSeries('conf', 'Keyakinan', f.hourly.confidence)} digits={2} yRange={[0, 1]} levels={a ? [{ v: a.method.confidence.high, label: `tinggi ≥ ${num(a.method.confidence.high, 2)}` }, { v: a.method.confidence.mid, label: `sedang ≥ ${num(a.method.confidence.mid, 2)}` }] : []} {boundary} xLabels />
 			{:else if f}
@@ -228,9 +297,9 @@
 		<DataTable title="Gabungan dan statistik antarmodel" file="jam-per-jam" cols={HOURLY} rows={hours} rowTime={(h) => h.t} {readT} max={420} note={!a ? 'Statistik antarmodel menunggu rincian analisis.' : undefined} />
 		<div>
 			<label class="cek">Per model:
-				<select bind:value={pickId}>{#each PICKS as p (p.id)}<option value={p.id} disabled={p.id === 't_corrected' && !a?.hourly.t_corrected}>{p.label} ({p.unit})</option>{/each}</select>
+				<select bind:value={pickId}>{#each PICKS as p (p.id)}<option value={p.id} disabled={(p.id === 't_corrected' && !a?.hourly.t_corrected) || (isExtra(p.id) && !x)}>{p.label} ({p.unit})</option>{/each}</select>
 			</label>
-			<DataTable title="{pick.label} per sumber, {pick.unit}" file="per-model-{pick.id}" badge={pick.ok ? 'V' : 'BV'} cols={PER_MODEL} rows={hours} rowTime={(h) => h.t} {readT} max={420} />
+			<DataTable title="{pick.label} per sumber, {pick.unit}" file="per-model-{pick.id}" badge={pick.ok ? 'V' : pick.id === 'pmsl' || pick.id === 'vis' ? extraBadge(pick.id) : 'BV'} cols={PER_MODEL} rows={hours} rowTime={(h) => h.t} {readT} max={420} note={pick.id === 'cape' ? CAPE_NOTE : isExtra(pick.id) && lacking(pick.id) ? `${lacking(pick.id)}Tidak ada nilai gabungannya.` : undefined} />
 		</div>
 	{/if}
 </Bagian>
