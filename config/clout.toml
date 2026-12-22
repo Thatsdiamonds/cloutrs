@@ -1,0 +1,196 @@
+# Konfigurasi data Clout. Diubah di sini lalu `python -m clout migrate` untuk menyinkronkan ke DB.
+
+default_location = "keputih"
+bbox = [108.5, -8.9, 114.7, -5.8]        # [barat, selatan, timur, utara] Jateng–DIY–Jatim
+
+[bmkg]
+# {adm4} diganti kode wilayah tingkat kelurahan
+url_template = "https://www.bmkg.go.id/publik/cuaca/{adm4}"
+min_interval_s = 1.2                      # batas BMKG: 60 permintaan/menit/IP
+
+[[stations]]
+icao = "WARR"
+name = "Juanda, Surabaya"
+lat = -7.3798
+lon = 112.7869
+
+[[stations]]
+icao = "WAHS"
+name = "Ahmad Yani, Semarang"
+lat = -6.9708
+lon = 110.3739
+
+[[stations]]
+icao = "WAHI"
+name = "Yogyakarta International (YIA), Kulon Progo"
+lat = -7.9040
+lon = 110.0600
+
+[[stations]]
+icao = "WADY"
+name = "Banyuwangi"
+lat = -8.3105
+lon = 114.3400
+
+# --- Lokasi -----------------------------------------------------------------
+# station      : stasiun METAR untuk verifikasi (kosong = belum terverifikasi)
+# weights_from : lokasi yang bobotnya dipinjam bila tidak punya stasiun
+# adm4         : kode BMKG; kosong = prakiraan BMKG tidak diambil untuk titik ini
+
+[[locations]]
+code = "keputih"
+name = "Keputih, Surabaya"
+region = "Jawa Timur"
+adm4 = "35.78.09.1001"
+lat = -7.2897
+lon = 112.8195
+station = "WARR"
+
+[[locations]]
+code = "semarang"
+name = "Semarang (Ahmad Yani)"
+region = "Jawa Tengah"
+adm4 = "33.74.13.1004"          # Tambakharjo, Semarang Barat (dicek ke API BMKG 22 Des 2026)
+lat = -6.9708
+lon = 110.3739
+station = "WAHS"
+
+[[locations]]
+code = "kulonprogo"
+name = "Kulon Progo (YIA)"
+region = "DI Yogyakarta"
+adm4 = "34.01.01.2003"          # Palihan, Temon (dicek ke API BMKG 22 Des 2026)
+lat = -7.9040
+lon = 110.0600
+station = "WAHI"
+
+[[locations]]
+code = "banyuwangi"
+name = "Banyuwangi"
+region = "Jawa Timur"
+adm4 = "35.10.25.2001"          # Blimbingsari (dicek ke API BMKG 22 Des 2026)
+lat = -8.3105
+lon = 114.3400
+station = "WADY"
+
+[[locations]]
+code = "malang"
+name = "Malang"
+region = "Jawa Timur"
+adm4 = "35.73.02.1007"          # Kauman, Klojen (dicek ke API BMKG 22 Des 2026)
+lat = -7.9797
+lon = 112.6304
+weights_from = "keputih"
+
+[[locations]]
+code = "solo"
+name = "Solo (Surakarta)"
+region = "Jawa Tengah"
+adm4 = "33.72.03.1009"          # Kauman, Pasar Kliwon (dicek ke API BMKG 22 Des 2026)
+lat = -7.5755
+lon = 110.8243
+weights_from = "semarang"
+
+[[locations]]
+code = "pati"
+name = "Pati"
+region = "Jawa Tengah"
+adm4 = "33.18.10.1007"          # Pati Kidul, Pati (dicek ke API BMKG 22 Des 2026)
+lat = -6.7559
+lon = 111.0380
+weights_from = "semarang"       # stasiun terdekat ±77 km; tidak ada observasi di Pati
+
+[[locations]]
+code = "rembang"
+name = "Rembang"
+region = "Jawa Tengah"
+adm4 = "33.17.10.2026"          # Sawahan, Rembang (dicek ke API BMKG 22 Des 2026)
+lat = -6.7083
+lon = 111.3417
+weights_from = "semarang"       # stasiun terdekat ±111 km; tidak ada observasi di Rembang
+
+# --- Sumber -----------------------------------------------------------------
+# tier core       : inti blend
+# tier complement : ikut blend setelah koreksi bias (ECMWF bias dingin, hujan berlebih)
+# meta_dir        : direktori meta.json Open-Meteo untuk waktu inisialisasi run
+
+[[sources]]
+code = "icon_global"
+provider = "open-meteo"
+label = "ICON"
+role = "model"
+tier = "core"
+resolution_km = 13
+
+[[sources]]
+code = "ukmo_global_deterministic_10km"
+provider = "open-meteo"
+label = "UKMO 10 km"
+role = "model"
+tier = "core"
+resolution_km = 10
+meta_dir = "ukmo_global_deterministic_10km"
+
+[[sources]]
+code = "meteofrance_arpege_world"
+provider = "open-meteo"
+label = "ARPEGE"
+role = "model"
+tier = "core"
+resolution_km = 25
+meta_dir = "meteofrance_arpege_world025"
+
+[[sources]]
+code = "gfs_global"
+provider = "open-meteo"
+label = "GFS"
+role = "model"
+tier = "core"
+resolution_km = 13
+meta_dir = "ncep_gfs013"
+
+[[sources]]
+code = "ecmwf_ifs"
+provider = "open-meteo"
+label = "ECMWF IFS 9 km"
+role = "model"
+tier = "complement"
+resolution_km = 9
+meta_dir = "ecmwf_ifs"
+
+[[sources]]
+code = "ecmwf_aifs025_single"
+provider = "open-meteo"
+label = "ECMWF AIFS"
+role = "model"
+tier = "complement"
+resolution_km = 25
+meta_dir = "ecmwf_aifs025_single"
+
+[[sources]]
+code = "bmkg"
+provider = "bmkg"
+label = "BMKG"
+role = "official"
+tier = "none"
+
+[[sources]]
+code = "blend"
+provider = "clout"
+label = "Blend Clout"
+role = "blend"
+tier = "none"
+
+[[sources]]
+code = "ens_mean"
+provider = "clout"
+label = "Rata-rata model"
+role = "baseline"
+tier = "none"
+
+[[sources]]
+code = "climatology"
+provider = "clout"
+label = "Klimatologi"
+role = "baseline"
+tier = "none"
