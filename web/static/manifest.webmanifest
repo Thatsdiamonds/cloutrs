@@ -1,0 +1,17 @@
+{
+	"name": "Clout: prakiraan cuaca gabungan",
+	"short_name": "Clout",
+	"description": "Prakiraan cuaca gabungan untuk Jawa Timur dan Jawa Tengah, dengan bobot dari verifikasi lokal.",
+	"lang": "id",
+	"start_url": ".",
+	"scope": ".",
+	"display": "standalone",
+	"background_color": "#e8edef",
+	"theme_color": "#23308f",
+	"icons": [
+		{ "src": "icon-192.png", "sizes": "192x192", "type": "image/png" },
+		{ "src": "icon-512.png", "sizes": "512x512", "type": "image/png" },
+		{ "src": "icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+		{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml" }
+	]
+}

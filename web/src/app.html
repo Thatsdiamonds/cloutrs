@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="id">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+		<meta name="description" content="Clout: prakiraan cuaca gabungan untuk Jawa Timur dan Jawa Tengah, dengan bobot dari verifikasi lokal." />
+		<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+		<meta name="theme-color" content="#151c23" media="(prefers-color-scheme: dark)" />
+		<link rel="preconnect" href="https://tiles.openfreemap.org" crossorigin />
+		<link rel="manifest" href="%sveltekit.assets%/manifest.webmanifest" />
+		<link rel="icon" href="%sveltekit.assets%/icon.svg" type="image/svg+xml" />
+		<link rel="apple-touch-icon" href="%sveltekit.assets%/icon-192.png" />
+		<title>Clout</title>
+		<style>
+			#boot {
+				position: fixed;
+				inset: 0;
+				display: grid;
+				place-content: center;
+				gap: 12px;
+				justify-items: center;
+				font: 15px system-ui, sans-serif;
+				background: #e8edef;
+				color: #15212b;
+			}
+			@media (prefers-color-scheme: dark) {
+				#boot {
+					background: #0c1217;
+					color: #e9eef1;
+				}
+			}
+			#boot button {
+				font: inherit;
+				padding: 6px 14px;
+			}
+		</style>
+		%sveltekit.head%
+	</head>
+	<body>
+		<div id="boot" role="status">
+			<span id="boot-msg">Memuat Clout…</span>
+			<button id="boot-fix" hidden>Pulihkan aplikasi</button>
+		</div>
+		<script>
+			// Pengawas awal: bila aplikasi tidak terpasang dalam 12 detik (cangkang lama rusak,
+			// chunk hilang, service worker bermasalah), tawarkan pemulihan: buang service worker
+			// dan cache cangkang, lalu muat ulang dari jaringan. Data prakiraan tersimpan tidak dihapus.
+			(function () {
+				var msg = document.getElementById('boot-msg');
+				var fix = document.getElementById('boot-fix');
+				function recover() {
+					var jobs = [];
+					try {
+						if (navigator.serviceWorker) {
+							jobs.push(
+								navigator.serviceWorker.getRegistrations().then(function (rs) {
+									return Promise.all(rs.map(function (r) { return r.unregister(); }));
+								})
+							);
+						}
+						if (window.caches) {
+							jobs.push(
+								caches.keys().then(function (ks) {
+									return Promise.all(ks.filter(function (k) { return k.indexOf('clout-shell-') === 0; }).map(function (k) { return caches.delete(k); }));
+								})
+							);
+						}
+					} catch (e) {}
+					Promise.all(jobs).catch(function () {}).then(function () { location.reload(); });
+				}
+				fix.onclick = recover;
+				function stuck() {
+					if (window.__cloutBooted) return;
+					var auto = false;
+					try {
+						auto = !!(navigator.serviceWorker && navigator.serviceWorker.controller) && !sessionStorage.getItem('clout:boot-recovered');
+						if (auto) sessionStorage.setItem('clout:boot-recovered', '1');
+					} catch (e) {}
+					if (auto) return recover();
+					msg.textContent = 'Clout tidak berhasil dimuat. Periksa koneksi, lalu coba pulihkan.';
+					fix.hidden = false;
+				}
+				setTimeout(stuck, 12000);
+				window.addEventListener('error', function (e) {
+					// galat memuat skrip utama: jangan menunggu 12 detik
+					if (e.target && e.target.tagName === 'SCRIPT' && !window.__cloutBooted) stuck();
+				}, true);
+			})();
+		</script>
+		<div style="display: contents">%sveltekit.body%</div>
+	</body>
+</html>
