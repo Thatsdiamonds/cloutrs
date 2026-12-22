@@ -727,6 +727,7 @@ def build(conn: psycopg.Connection, settings: Settings, now: datetime | None = N
         bbox = list(settings.bbox)
         global_payloads = [
             ("locations", {"default_location_id": settings.default_location, "bbox": bbox,
+                           "coverage_radius_km": settings.coverage_radius_km,
                            "locations": [location_json(loc, settings) for loc in settings.locations]}),
             ("alerts", alerts_data(conn, now)),
         ]

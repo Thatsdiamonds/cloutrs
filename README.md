@@ -63,9 +63,12 @@ Perintah lain:
 
 ## Lokasi
 
-Delapan titik di `config/clout.toml`. Keputih (Surabaya), Semarang, Kulon Progo, dan Banyuwangi punya stasiun
-METAR aktif, jadi bobotnya berasal dari verifikasi setempat. Malang, Solo, Pati, dan Rembang tidak punya
+Sembilan titik di `config/clout.toml`. Keputih (Surabaya), Semarang, Kulon Progo, dan Banyuwangi punya stasiun
+METAR aktif, jadi bobotnya berasal dari verifikasi setempat. Malang, Solo, Pati, Juwana, dan Rembang tidak punya
 observasi; titik-titik itu ditandai belum terverifikasi dan meminjam bobot dari stasiun terdekat.
+
+Data hanya ada di titik-titik itu. Ketukan di peta memilih titik terdekat dan menampilkan jaraknya; lebih jauh
+dari `coverage_radius_km` (bawaan 25 km) ditandai di luar cakupan.
 
 ## Validasi
 
@@ -83,3 +86,7 @@ stasiun, dibanding model tunggal terbaik yang dipilih setelah melihat hasil):
 
 Prakiraan dan peringatan dini: [BMKG](https://www.bmkg.go.id). Model global: [Open-Meteo](https://open-meteo.com)
 (paket gratisnya hanya untuk pemakaian non-komersial). Observasi: [Iowa Environmental Mesonet](https://mesonet.agron.iastate.edu).
+
+## Lisensi
+
+[MIT](LICENSE). Data dari sumber di atas tetap tunduk pada ketentuan masing-masing penyedia.

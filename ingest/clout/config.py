@@ -75,6 +75,7 @@ class Settings:
     ai_model: str
     default_location: str
     bbox: tuple[float, float, float, float]
+    coverage_radius_km: float
     bmkg_url_template: str
     bmkg_min_interval_s: float
     stations: tuple[Station, ...] = field(default_factory=tuple)
@@ -114,6 +115,7 @@ def settings() -> Settings:
         ai_model=os.environ.get("AI_MODEL", ""),
         default_location=cfg["default_location"],
         bbox=tuple(cfg["bbox"]),
+        coverage_radius_km=float(cfg.get("map", {}).get("coverage_radius_km", 25)),
         bmkg_url_template=cfg["bmkg"]["url_template"],
         bmkg_min_interval_s=float(cfg["bmkg"].get("min_interval_s", 1.2)),
         stations=tuple(Station(**s) for s in cfg["stations"]),

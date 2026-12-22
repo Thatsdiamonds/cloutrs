@@ -118,6 +118,7 @@ Pemilihan rentang waktu, variabel, dan model dilakukan **di klien** terhadap pay
 interface LocationsData {
   default_location_id: string;
   bbox: [number, number, number, number];   // [barat, selatan, timur, utara]
+  coverage_radius_km: number;               // ketukan lebih jauh dari ini ke titik terdekat = 'di luar cakupan'
   locations: Location[];
 }
 interface Location {

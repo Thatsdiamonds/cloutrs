@@ -3,6 +3,10 @@
 default_location = "keputih"
 bbox = [108.5, -8.9, 114.7, -5.8]        # [barat, selatan, timur, utara] Jateng–DIY–Jatim
 
+[map]
+# Ketukan di peta memilih titik terdekat. Lebih jauh dari batas ini, tampilan menandainya "di luar cakupan".
+coverage_radius_km = 25
+
 [bmkg]
 # {adm4} diganti kode wilayah tingkat kelurahan
 url_template = "https://www.bmkg.go.id/publik/cuaca/{adm4}"
@@ -108,6 +112,15 @@ adm4 = "33.17.10.2026"          # Sawahan, Rembang (dicek ke API BMKG 22 Des 202
 lat = -6.7083
 lon = 111.3417
 weights_from = "semarang"       # stasiun terdekat ±111 km; tidak ada observasi di Rembang
+
+[[locations]]
+code = "juwana"
+name = "Juwana, Pati"
+region = "Jawa Tengah"
+adm4 = "33.18.08.2025"          # Kudukeras, Juwana (dicek ke API BMKG 22 Des 2026)
+lat = -6.7150
+lon = 111.1510
+weights_from = "semarang"       # stasiun terdekat ±90 km; tidak ada observasi di Juwana
 
 # --- Sumber -----------------------------------------------------------------
 # tier core       : inti blend
