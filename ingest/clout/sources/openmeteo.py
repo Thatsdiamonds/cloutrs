@@ -1,0 +1,162 @@
+"""Open-Meteo: prakiraan model global (live) dan Previous Runs API (backfill)."""
+from __future__ import annotations
+
+import json
+from datetime import UTC, date, datetime, timedelta
+
+from clout.config import MAX_LEAD_H, Location, Source
+from clout.http import Fetcher, FetchError, archive_raw, content_hash
+from clout.records import BackfillSeries, FcPoint, FcRun, bounded
+
+FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+PREVIOUS_URL = "https://previous-runs-api.open-meteo.com/v1/forecast"
+META_URL = "https://api.open-meteo.com/data/{dir}/static/meta.json"
+
+# nama variabel Open-Meteo -> (field kanonik, batas bawah, batas atas)
+VARS = {
+    "temperature_2m": ("t", -20.0, 55.0),
+    "relative_humidity_2m": ("rh", 0.0, 100.0),
+    "precipitation": ("precip", 0.0, 500.0),
+    "wind_speed_10m": ("ws", 0.0, 300.0),
+    "wind_direction_10m": ("wd", 0.0, 360.0),
+    "cloud_cover": ("tcc", 0.0, 100.0),
+}
+BACKFILL_VARS = ("temperature_2m", "precipitation")
+
+
+def _parse_time(text: str) -> datetime:
+    return datetime.fromisoformat(text).replace(tzinfo=UTC)
+
+
+def _as_list(payload) -> list[dict]:
+    if isinstance(payload, dict):
+        if payload.get("error"):
+            raise FetchError(f"Open-Meteo: {payload.get('reason', 'galat')}")
+        return [payload]
+    if isinstance(payload, list):
+        return payload
+    raise FetchError("Open-Meteo: bentuk respons tidak dikenal")
+
+
+def _series(hourly: dict, var: str, model: str, single_model: bool) -> list:
+    key = f"{var}_{model}"
+    if key in hourly:
+        return hourly[key]
+    if single_model and var in hourly:
+        return hourly[var]
+    return []
+
+
+def fetch_run_times(fetcher: Fetcher, models: list[Source]) -> dict[str, datetime]:
+    """Waktu inisialisasi run terbaru per model. Model tanpa meta tidak ada di hasil."""
+    out: dict[str, datetime] = {}
+    for m in models:
+        if not m.meta_dir:
+            continue
+        try:
+            meta = json.loads(fetcher.get(META_URL.format(dir=m.meta_dir), retries=1, timeout=15))
+            out[m.code] = datetime.fromtimestamp(int(meta["last_run_initialisation_time"]), UTC)
+        except (FetchError, ValueError, KeyError, TypeError):
+            continue
+    return out
+
+
+def estimate_issued(fetched_at: datetime) -> datetime:
+    """Perkiraan waktu terbit bila meta tidak tersedia: siklus 6 jam, tersedia ~5 jam kemudian."""
+    base = fetched_at.astimezone(UTC) - timedelta(hours=5)
+    return base.replace(hour=base.hour - base.hour % 6, minute=0, second=0, microsecond=0)
+
+
+def fetch_forecast(
+    fetcher: Fetcher, locations: list[Location], models: list[Source], data_dir, now: datetime
+) -> tuple[list[FcRun], dict[str, str]]:
+    """Satu panggilan untuk semua lokasi × model.
+
+    Mengembalikan (daftar run, galat per kode model). Model yang tidak punya data dicatat galatnya,
+    model lain tetap diproses.
+    """
+    params = {
+        "latitude": ",".join(f"{loc.lat:.4f}" for loc in locations),
+        "longitude": ",".join(f"{loc.lon:.4f}" for loc in locations),
+        "hourly": ",".join(VARS),
+        "models": ",".join(m.code for m in models),
+        "forecast_days": 4,
+        "timezone": "UTC",
+    }
+    raw = fetcher.get(FORECAST_URL, params=params)
+    raw_key = archive_raw(data_dir, "open-meteo", "forecast.json", raw, now)
+    try:
+        blocks = _as_list(json.loads(raw))
+    except ValueError as exc:
+        raise FetchError(f"Open-Meteo: JSON rusak ({exc})") from exc
+    if len(blocks) != len(locations):
+        raise FetchError(f"Open-Meteo: {len(blocks)} blok untuk {len(locations)} lokasi")
+
+    issued = fetch_run_times(fetcher, models)
+    runs: list[FcRun] = []
+    errors: dict[str, str] = {}
+    for loc, block in zip(locations, blocks):
+        hourly = block.get("hourly") or {}
+        times = [_parse_time(t) for t in hourly.get("time", [])]
+        for m in models:
+            issued_at = issued.get(m.code)
+            est = issued_at is None
+            if issued_at is None:
+                issued_at = estimate_issued(now)
+            cols = {field: (_series(hourly, var, m.code, len(models) == 1), lo, hi) for var, (field, lo, hi) in VARS.items()}
+            points: list[FcPoint] = []
+            for i, valid in enumerate(times):
+                lead = (valid - issued_at).total_seconds() / 3600
+                if lead < 0 or lead >= MAX_LEAD_H:
+                    continue
+                vals = {f: (bounded(col[i], lo, hi) if i < len(col) else None) for f, (col, lo, hi) in cols.items()}
+                if vals["t"] is None and vals["precip"] is None:
+                    continue
+                points.append(FcPoint(valid_at=valid, **vals))
+            if not points:
+                errors[m.code] = "tidak ada data"
+                continue
+            digest = content_hash(json.dumps([[p.valid_at.isoformat(), p.t, p.rh, p.precip, p.ws, p.wd, p.tcc] for p in points]))
+            runs.append(FcRun(m.code, loc.code, issued_at, est, now, digest, points, raw_key))
+    return runs, errors
+
+
+def fetch_previous_runs(
+    fetcher: Fetcher, loc: Location, models: list[Source], start: date, end: date, data_dir, now: datetime
+) -> list[BackfillSeries]:
+    """Prakiraan lampau per lead: variabel polos = run terakhir (bucket 0), previous_dayN = bucket N."""
+    hourly = []
+    for var in BACKFILL_VARS:
+        hourly += [var, f"{var}_previous_day1", f"{var}_previous_day2"]
+    params = {
+        "latitude": f"{loc.lat:.4f}",
+        "longitude": f"{loc.lon:.4f}",
+        "hourly": ",".join(hourly),
+        "models": ",".join(m.code for m in models),
+        "start_date": start.isoformat(),
+        "end_date": end.isoformat(),
+        "timezone": "UTC",
+    }
+    raw = fetcher.get(PREVIOUS_URL, params=params, timeout=90)
+    archive_raw(data_dir, "open-meteo", f"previous_{loc.code}.json", raw, now)
+    block = _as_list(json.loads(raw))[0]
+    data = block.get("hourly") or {}
+    times = [_parse_time(t) for t in data.get("time", [])]
+    cutoff = now.replace(minute=0, second=0, microsecond=0)
+    out: list[BackfillSeries] = []
+    for m in models:
+        for bucket, suffix in ((0, ""), (1, "_previous_day1"), (2, "_previous_day2")):
+            t_col = _series(data, f"temperature_2m{suffix}", m.code, len(models) == 1)
+            p_col = _series(data, f"precipitation{suffix}", m.code, len(models) == 1)
+            series = BackfillSeries(m.code, loc.code, bucket)
+            for i, valid in enumerate(times):
+                if valid >= cutoff:
+                    break
+                t = bounded(t_col[i], -20.0, 55.0) if i < len(t_col) else None
+                p = bounded(p_col[i], 0.0, 500.0) if i < len(p_col) else None
+                if t is None and p is None:
+                    continue
+                series.points.append(FcPoint(valid_at=valid, t=t, precip=p))
+            if series.points:
+                out.append(series)
+    return out

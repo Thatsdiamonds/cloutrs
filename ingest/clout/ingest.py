@@ -1,0 +1,182 @@
+"""Orkestrasi pengambilan data. Setiap sumber terisolasi: satu gagal, yang lain tetap jalan."""
+from __future__ import annotations
+
+import logging
+import time
+from datetime import UTC, date, datetime, timedelta
+
+import psycopg
+
+from clout import store
+from clout.config import Settings
+from clout.db import Ids, load_ids
+from clout.http import Fetcher, FetchError
+from clout.sources import bmkg, bmkg_alerts, metar, openmeteo
+
+log = logging.getLogger("clout.ingest")
+
+
+def _fetcher(settings: Settings) -> Fetcher:
+    return Fetcher(
+        settings.user_agent,
+        min_interval={
+            "www.bmkg.go.id": settings.bmkg_min_interval_s,
+            "api.bmkg.go.id": settings.bmkg_min_interval_s,
+            metar.HOST: 2.0,
+            "previous-runs-api.open-meteo.com": 1.0,
+        },
+    )
+
+
+def _err(exc: Exception) -> str:
+    return exc.short() if isinstance(exc, FetchError) else f"{type(exc).__name__}: {exc}"[:160]
+
+
+def ingest_models(conn: psycopg.Connection, settings: Settings, ids: Ids, fetcher: Fetcher, now: datetime) -> dict:
+    models = list(settings.models)
+    try:
+        runs, errors = openmeteo.fetch_forecast(fetcher, list(settings.locations), models, settings.data_dir, now)
+    except Exception as exc:  # noqa: BLE001 - sumber apa pun tidak boleh menghentikan siklus
+        conn.rollback()
+        for m in models:
+            store.mark_status(conn, m.code, m.label, "model", now, _err(exc))
+        conn.commit()
+        log.warning("Open-Meteo gagal: %s", exc)
+        return {"ok": False, "error": _err(exc)}
+    saved = same = 0
+    failed: dict[str, str] = dict(errors)
+    for run in runs:
+        try:
+            result = store.save_run(conn, ids, run)
+            conn.commit()
+            saved += result == "saved"
+            same += result == "same"
+        except Exception as exc:
+            conn.rollback()
+            failed[run.source] = _err(exc)
+            log.exception("gagal menyimpan run %s/%s", run.source, run.location)
+    for m in models:
+        store.mark_status(conn, m.code, m.label, "model", now, failed.get(m.code))
+    conn.commit()
+    return {"ok": not failed, "saved": saved, "same": same, "errors": failed}
+
+
+def ingest_bmkg(conn: psycopg.Connection, settings: Settings, ids: Ids, fetcher: Fetcher, now: datetime) -> dict:
+    targets = [loc for loc in settings.locations if loc.adm4]
+    src = settings.source("bmkg")
+    saved = 0
+    errors: dict[str, str] = {}
+    for loc in targets:
+        try:
+            run = bmkg.fetch(fetcher, loc, settings.bmkg_url_template, settings.data_dir, now)
+            saved += store.save_run(conn, ids, run) == "saved"
+            conn.commit()
+        except Exception as exc:  # noqa: BLE001
+            conn.rollback()
+            errors[loc.code] = _err(exc)
+            log.warning("BMKG %s gagal: %s", loc.code, exc)
+    error = None
+    if targets and len(errors) == len(targets):
+        error = next(iter(errors.values()))
+    elif errors:
+        error = f"{len(errors)} dari {len(targets)} lokasi gagal"
+    store.mark_status(conn, src.code, src.label, "official", now, error)
+    conn.commit()
+    return {"ok": not errors, "saved": saved, "errors": errors}
+
+
+def ingest_metar(conn: psycopg.Connection, settings: Settings, fetcher: Fetcher, now: datetime, days_back: int = 2) -> dict:
+    stations = sorted({loc.station for loc in settings.locations if loc.station})
+    known = {s.icao for s in settings.stations}
+    today = now.astimezone(UTC).date()
+    try:
+        obs = metar.fetch(fetcher, stations, today - timedelta(days=days_back), today, settings.data_dir, now)
+        n = store.save_obs(conn, known, obs)
+        conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        conn.rollback()
+        for s in stations:
+            store.mark_status(conn, f"metar:{s}", f"METAR {s}", "observation", now, _err(exc))
+        conn.commit()
+        log.warning("METAR gagal: %s", exc)
+        return {"ok": False, "error": _err(exc)}
+    fresh_after = now - timedelta(hours=3)
+    latest: dict[str, datetime] = {}
+    for o in obs:
+        if o.station not in latest or o.observed_at > latest[o.station]:
+            latest[o.station] = o.observed_at
+    quiet = {}
+    for s in stations:
+        last = latest.get(s)
+        err = None if last and last >= fresh_after else "tidak ada laporan dalam 3 jam terakhir"
+        if err:
+            quiet[s] = err
+        store.mark_status(conn, f"metar:{s}", f"METAR {s}", "observation", now, err)
+    conn.commit()
+    return {"ok": not quiet, "rows": n, "errors": quiet}
+
+
+def ingest_alerts(conn: psycopg.Connection, fetcher: Fetcher, now: datetime) -> dict:
+    key, label = "bmkg_alerts", "Peringatan dini BMKG"
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT source_url FROM alerts WHERE fetched_at > now() - interval '3 days'")
+            known = {r[0] for r in cur.fetchall() if r[0]}
+        n = store.save_alerts(conn, bmkg_alerts.fetch(fetcher, known))
+        store.mark_status(conn, key, label, "official", now)
+        conn.commit()
+        return {"ok": True, "new": n}
+    except Exception as exc:  # noqa: BLE001
+        conn.rollback()
+        store.mark_status(conn, key, label, "official", now, _err(exc))
+        conn.commit()
+        log.warning("peringatan BMKG gagal: %s", exc)
+        return {"ok": False, "error": _err(exc)}
+
+
+def run_ingest(conn: psycopg.Connection, settings: Settings, now: datetime | None = None) -> dict:
+    """Satu siklus pengambilan dari semua sumber."""
+    now = now or datetime.now(UTC)
+    ids = load_ids(conn)
+    with _fetcher(settings) as fetcher:
+        return {
+            "models": ingest_models(conn, settings, ids, fetcher, now),
+            "bmkg": ingest_bmkg(conn, settings, ids, fetcher, now),
+            "alerts": ingest_alerts(conn, fetcher, now),
+            "metar": ingest_metar(conn, settings, fetcher, now),
+        }
+
+
+def run_backfill(conn: psycopg.Connection, settings: Settings, days: int = 75, now: datetime | None = None,
+                 only: set[str] | None = None) -> dict:
+    """Isi prakiraan lampau (Previous Runs API) dan observasi METAR supaya verifikasi langsung punya data."""
+    now = now or datetime.now(UTC)
+    ids = load_ids(conn)
+    today = now.date()
+    start: date = today - timedelta(days=days)
+    out: dict = {"forecast_rows": 0, "obs_rows": 0, "errors": {}}
+    with _fetcher(settings) as fetcher:
+        targets = [loc for loc in settings.locations if not only or loc.code in only]
+        for loc in targets:
+            try:
+                series = openmeteo.fetch_previous_runs(fetcher, loc, list(settings.models), start, today, settings.data_dir, now)
+                out["forecast_rows"] += store.save_backfill(conn, ids, series)
+                conn.commit()
+                log.info("backfill prakiraan %s: %d deret", loc.code, len(series))
+            except Exception as exc:  # noqa: BLE001
+                conn.rollback()
+                out["errors"][f"prakiraan:{loc.code}"] = _err(exc)
+                log.warning("backfill prakiraan %s gagal: %s", loc.code, exc)
+        known = {s.icao for s in settings.stations}
+        for icao in sorted({loc.station for loc in targets if loc.station}):
+            try:
+                obs = metar.fetch(fetcher, [icao], start - timedelta(days=1), today, settings.data_dir, now)
+                out["obs_rows"] += store.save_obs(conn, known, obs)
+                conn.commit()
+                log.info("backfill METAR %s: %d laporan", icao, len(obs))
+            except Exception as exc:  # noqa: BLE001
+                conn.rollback()
+                out["errors"][f"metar:{icao}"] = _err(exc)
+                log.warning("backfill METAR %s gagal: %s", icao, exc)
+            time.sleep(1.0)
+    return out
