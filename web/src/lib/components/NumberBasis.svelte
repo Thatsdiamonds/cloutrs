@@ -4,11 +4,12 @@
 -->
 <script lang="ts">
 	import type { ForecastData } from '../api/types';
-	import { TERMS } from '../copy';
+	import { TERMS, VALIDATION } from '../copy';
 	import { app } from '../state/app.svelte';
+	import { PEAK_MIN_PROB, type BlockView } from '../util/card';
 	import { num, pct } from '../util/format';
 
-	let { f }: { f: ForecastData } = $props();
+	let { f, blocks }: { f: ForecastData; blocks: readonly BlockView[] } = $props();
 
 	const loc = $derived(f.location);
 	const place = $derived(loc.name.split(',')[0]);
@@ -31,9 +32,12 @@
 				? `bobot ${what} dipinjam dari ${lender}`
 				: `bobot ${what} dari pencocokan ${f.weights.n_days} hari`
 	);
+	/** ada blok yang peluangnya di kisaran yang dalam uji terbukti terlalu tinggi */
+	const highBlocks = $derived(app.variable === 'hujan' && !equal && blocks.some((b) => b.prob !== null && b.prob >= PEAK_MIN_PROB));
 	const bmkgOut = $derived(!('bmkg' in f.weights.rain) && !f.summary.sources.includes('bmkg'));
 </script>
 
+{#if highBlocks}<p class="high">{VALIDATION.blocksHigh}</p>{/if}
 {#if loc.coverage === 'derived'}
 	<p class="tier">
 		Tidak ada stasiun pengamatan di {place}.
@@ -77,6 +81,12 @@
 		background: var(--soga-soft);
 		font-size: 12.5px;
 		line-height: 1.4;
+	}
+	.high {
+		margin-bottom: 6px;
+		font-size: 12.5px;
+		line-height: 1.4;
+		color: var(--ink-2);
 	}
 	.basis {
 		margin-top: 8px;

@@ -4,6 +4,8 @@
   hanya satu kolom yang masuk urutan Tab, sisanya dijangkau dengan panah kiri dan kanan.
 -->
 <script lang="ts">
+	import type { WeightBasis } from '../api/types';
+	import { rainProb } from '../copy';
 	import { VARIABLE_META } from '../map/points';
 	import type { Variable } from '../state/app.svelte';
 	import { amountText, blockStamp, clockRange, compassLong, type BlockView } from '../util/card';
@@ -14,6 +16,8 @@
 	interface Props {
 		blocks: BlockView[];
 		variable: Variable;
+		/** menentukan arti angka hujan */
+		basis: WeightBasis;
 		offsetS: number;
 		/** blok yang memuat waktu terpilih; -1 selama mengikuti "sekarang" */
 		selected: number;
@@ -21,12 +25,13 @@
 		current: number;
 		onselect: (t: number) => void;
 	}
-	let { blocks, variable, offsetS, selected, current, onselect }: Props = $props();
+	let { blocks, variable, basis, offsetS, selected, current, onselect }: Props = $props();
 
 	const meta = $derived(VARIABLE_META[variable]);
 	const hasBmkg = $derived(variable === 'hujan' && blocks.some((b) => b.bmkgRain !== null));
+	const words = $derived(rainProb(basis));
 	const caption = $derived(
-		variable === 'hujan' ? 'Peluang hujan per blok 3 jam (≥ 0,5 mm)' : variable === 'suhu' ? 'Suhu rata-rata per blok 3 jam' : 'Angin tertinggi per blok 3 jam'
+		variable === 'hujan' ? words.block : variable === 'suhu' ? 'Suhu rata-rata per blok 3 jam' : 'Angin tertinggi per blok 3 jam'
 	);
 
 	let rowEl = $state<HTMLDivElement | null>(null);
@@ -52,7 +57,7 @@
 			const mm = amountText(b.precip);
 			const value =
 				variable === 'hujan'
-					? `peluang hujan ${v === null ? 'belum tersedia' : pct(v)}${mm ? `, takaran model ${mm}` : ''}`
+					? `${words.name} ${v === null ? 'belum tersedia' : pct(v)}${mm ? `, takaran model ${mm}` : ''}`
 					: variable === 'suhu'
 						? `suhu ${v === null ? 'belum tersedia' : `${num(v, 0)} °C`}`
 						: `angin ${v === null ? 'belum tersedia' : `${num(v, 0)} km/jam${b.wd !== null ? ` dari ${compassLong(b.wd)}` : ''}`}`;
@@ -83,7 +88,7 @@
 
 <div class="strip">
 	<p class="cap">
-		{caption}{#if hasBmkg}<span class="key"><i class="dot" aria-hidden="true"></i>BMKG menyebut hujan</span>{/if}
+		<span title={variable === 'hujan' ? words.explain : undefined}>{caption}</span>{#if hasBmkg}<span class="key"><i class="dot" aria-hidden="true"></i>BMKG menyebut hujan</span>{/if}
 	</p>
 	<div class="grid narrow tnum">
 		<div class="names" aria-hidden="true">

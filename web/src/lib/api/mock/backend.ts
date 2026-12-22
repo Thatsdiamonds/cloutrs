@@ -20,6 +20,8 @@ export const FAULTS = [
 	'stale',
 	'empty',
 	'degraded',
+	'alertsfail',
+	'frozen',
 	'offline',
 	'slow',
 	'flaky',
@@ -45,6 +47,8 @@ export const FAULT_LABELS: Record<Fault, string> = {
 	stale: 'Payload basi (6 jam)',
 	empty: 'Belum ada data (health empty)',
 	degraded: 'BMKG gagal (HTTP 403)',
+	alertsfail: 'Umpan peringatan dini gagal (HTTP 503)',
+	frozen: 'Prakiraan GFS macet 50 jam, keluar dari gabungan',
 	offline: 'Jaringan putus',
 	slow: 'Jaringan lambat (3–5 dtk)',
 	flaky: 'Gagal selang-seling',
@@ -232,7 +236,7 @@ export function createMockFetch(opts: MockOptions): (input: string, init?: Reque
 			}
 			const q = typeof req.question === 'string' ? req.question : '';
 			if (!q.trim() || q.length > 1000) return errorBody(400, 'bad_request', 'Pertanyaan kosong atau terlalu panjang');
-			const a = mockAnswer(String(req.location_id ?? ''), q, { now, bmkgDown: on('degraded') });
+			const a = mockAnswer(String(req.location_id ?? ''), q, { now, bmkgDown: on('degraded'), frozen: on('frozen') });
 			if (!a) return errorBody(404, 'not_found', 'Lokasi tidak dikenal');
 			return json(200, {
 				schema_version: 1,
@@ -246,6 +250,8 @@ export function createMockFetch(opts: MockOptions): (input: string, init?: Reque
 		const built = buildFixture(kind, url.searchParams.get('loc') ?? '', {
 			now,
 			bmkgDown: on('degraded'),
+			alertsDown: on('alertsfail'),
+			frozen: on('frozen'),
 			aiConfigured: !st.faults.has('ai_off')
 		});
 		if (!built.ok) return errorBody(404, 'not_found', 'Lokasi tidak dikenal');

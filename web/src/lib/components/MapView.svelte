@@ -11,7 +11,7 @@
 	import { fade, fly } from 'svelte/transition';
 	import { FALLBACK_BBOX } from '../api/guards';
 	import type { Alert, Coverage } from '../api/types';
-	import { COVERAGE, MAP_TIME, SKILL, TERMS } from '../copy';
+	import { alertsUnchecked, COVERAGE, MAP_TIME, rainProb, SKILL, TERMS } from '../copy';
 	import { registerShortcuts, setMapKeysActive } from '../keys';
 	import { coverageFeatures, NO_COVERAGE, tapDistance } from '../map/coverage';
 	import type { Engine, MapFailure, MapTheme } from '../map/engine';
@@ -25,7 +25,7 @@
 	import { num, pct } from '../util/format';
 	import { nearest } from '../util/geo';
 	import { rampInk } from '../util/series';
-	import { fmtDayClock, fmtStamp, zoneLabel } from '../util/time';
+	import { fmtDayClock, fmtSince, fmtStamp, zoneLabel } from '../util/time';
 	import { blockLabel, hourSpanLabel, nearestSample, unwrapAngle } from '../util/timepos';
 	import PickNote from './PickNote.svelte';
 
@@ -90,10 +90,17 @@
 	const alertsDrawn = $derived(alerts.some((a) => a.polygons.length > 0));
 	const alertsFailed = $derived(app.alerts.view.failure !== null && app.alerts.view.snap === null);
 
+	/** daftar yang kosong dari umpan yang belum tercek tidak boleh terbaca sebagai "tidak ada peringatan" */
+	const alertsStale = $derived.by(() => {
+		const { checked, since } = app.alertFeed;
+		if (checked || app.alerts.view.snap === null) return null;
+		return alertsUnchecked(since === null ? null : fmtSince(since, app.now, app.offsetS));
+	});
+
 	const TIERS: Coverage[] = ['observed', 'derived', 'none'];
 	const RING_TITLE = { hujan: 'hujan harian', suhu: 'suhu' } as const;
 	const RING_RULE = {
-		hujan: 'Ambang sementara, skor Brier hujan harian: baik ≤ 0,15, lemah > 0,25. Abu-abu bila tidak lebih baik daripada klimatologi.',
+		hujan: 'Ambang sementara, skor Brier hujan harian: baik ≤ 0,15, lemah > 0,25. Abu-abu bila tidak lebih baik daripada klimatologi. Peluang per blok 3 jam di lingkarannya tidak ikut dinilai: di stasiun mana pun belum terbukti lebih baik daripada klimatologi.',
 		suhu: 'Ambang sementara, selisih suhu rata-rata: baik ≤ 1,0 °C, lemah > 1,5 °C.'
 	} as const;
 
@@ -486,9 +493,12 @@
 			</button>
 		{:else if alertsFailed}
 			<span class="chip">Peringatan dini BMKG tidak bisa dimuat</span>
+		{:else if alertsStale}
+			<span class="chip">{alertsStale}</span>
 		{/if}
 		<div id="alerts-pop" popover class="alerts-pop">
 			<h2>Peringatan dini BMKG</h2>
+			{#if alertsStale}<p class="a-meta">{alertsStale}; daftar ini bisa tidak lengkap.</p>{/if}
 			<ul>
 				{#each alertsOrdered as a (a.id)}
 					<li>
@@ -565,7 +575,7 @@
 	<section class={['legend', { closed: !legendOpen }]} aria-label="Legenda peta" bind:this={legendEl}>
 		<div class="lg-main">
 			<div class="lg-head">
-				<span class="lg-title">{meta.legend}</span>
+				<span class="lg-title" title={app.variable === 'hujan' ? rainProb('verified').explain : undefined}>{meta.legend}</span>
 				{#if mode !== 'fallback'}
 					<button class="lg-toggle" aria-expanded={legendOpen} onclick={() => (legendWanted = !legendWanted)}>{legendOpen ? 'Ringkas' : 'Legenda'}</button>
 				{/if}
@@ -600,7 +610,7 @@
 				</label>
 				<ul class="tiers">
 					{#each TIERS as tier (tier)}
-						<li title={COVERAGE[tier].explain}>
+						<li title={COVERAGE[tier].explain + (tier === 'none' && app.variable === 'hujan' ? ' Persen hujannya porsi model yang memprakirakan hujan.' : '')}>
 							<span class={['area', { off: !app.showCoverage }]} data-tier={tier} aria-hidden="true"><span class="ring" data-tier={tier}></span></span>
 							<span>
 								{COVERAGE[tier].label}

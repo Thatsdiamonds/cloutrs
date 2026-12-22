@@ -177,14 +177,15 @@ export function blockIndexOf(blockStarts: readonly number[], t: number, blockS: 
 
 /**
  * Rata-rata nilai per jam di tiap blok (cap jam dalam selang (awal, awal + blockS]). Blok tanpa
- * satu nilai pun bernilai null; nilai yang hilang tidak diisi.
+ * satu nilai pun bernilai null; nilai yang hilang tidak diisi. `atStart`: nilainya berlaku mulai
+ * capnya, seperti entri BMKG, jadi selangnya [awal, awal + blockS).
  */
-export function blockMeans(times: readonly number[], values: ReadonlyArray<N>, blockStarts: readonly number[], blockS: number): N[] {
+export function blockMeans(times: readonly number[], values: ReadonlyArray<N>, blockStarts: readonly number[], blockS: number, atStart = false): N[] {
 	const sum = blockStarts.map(() => 0);
 	const n = blockStarts.map(() => 0);
 	let j = 0;
 	for (let i = 0; i < times.length; i++) {
-		const t = times[i];
+		const t = atStart ? times[i] + 1 : times[i];
 		while (j < blockStarts.length && t > blockStarts[j] + blockS) j++;
 		if (j >= blockStarts.length) break;
 		const v = values[i];
@@ -241,6 +242,17 @@ export function windStep(kmh: N): WindStep {
 	if (kmh < WIND_LIMITS.fresh) return 'light';
 	if (kmh < WIND_LIMITS.strong) return 'fresh';
 	return 'strong';
+}
+
+/**
+ * Jam di sekitar panah (relatif terhadap jam panahnya) tempat nilai sumber yang jarang dicari. BMKG mengirim
+ * satu entri per blok 3 jam pada jam ke-0, 1, atau 2 dalam blok itu, jadi jarak antarentrinya bisa sampai
+ * 5 jam; dicari maju dari awal blok, satu entri tidak pernah dipakai dua panah. Laporan stasiun dicari ±1 jam.
+ */
+export function windOffsets(role: string, stepH: number): readonly number[] {
+	if (role === 'official') return stepH >= 3 ? [0, 1, 2] : [0];
+	if (role === 'observation') return stepH >= 3 ? [0, 1, -1] : [0];
+	return [0];
 }
 
 /** Panjang satu blok hujan, detik. */

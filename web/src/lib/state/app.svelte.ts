@@ -5,6 +5,7 @@
 import { createSubscriber } from 'svelte/reactivity';
 import { createCache } from '../api/cache';
 import { createClient, type Client } from '../api/client';
+import { isOverdue } from '../api/freshness';
 import { createHttp, defaultSleep } from '../api/http';
 import type { Fault, MockState } from '../api/mock/backend';
 import { Resource, Ticker, type ResourceView } from '../api/resource';
@@ -18,8 +19,10 @@ import {
 	type Location,
 	type ObsStation,
 	type ObservedNow,
-	type SourceHealth
+	type SourceHealth,
+	type WeightBasis
 } from '../api/types';
+import { alertFeed, type AlertFeed } from '../util/card';
 import { coverageAt, nearest, type CoverageAt, type CoverageRadii } from '../util/geo';
 import { fmtDayClock, zoneLabel } from '../util/time';
 import { coversNow, droppedByAxis, hourSpanLabel, indexWindow, isPlaySpeed, locate, nearestSample, nowIndex, type AxisPos, type PlaySpeed } from '../util/timepos';
@@ -244,6 +247,22 @@ class App {
 			}
 		}
 		return [...out.values()];
+	}
+
+	/** Umpan peringatan dini BMKG: apakah daftar yang dipegang boleh dibaca sebagai "tidak ada yang lain". */
+	get alertFeed(): AlertFeed {
+		const { snap, failure } = this.alerts.view;
+		const env = snap?.env ?? null;
+		// `health.state` 'stale' berbicara tentang model cuaca, bukan umpan peringatan, jadi tidak ikut menentukan
+		const fresh = this.online && env !== null && failure === null && env.health.state !== 'empty' && !isOverdue(env, this.now);
+		return alertFeed(env?.health.sources ?? [], fresh);
+	}
+
+	/** Dasar angka hujan di lokasi terpilih. Sebelum prakiraannya termuat, dibaca dari jangkauannya. */
+	get rainBasis(): WeightBasis {
+		const f = this.forecast.data;
+		if (f && f.location.id === this.locationId) return f.weights.basis;
+		return this.location?.coverage === 'none' ? 'equal' : this.location?.coverage === 'derived' ? 'borrowed' : 'verified';
 	}
 
 	sourceLabel(id: string): string {

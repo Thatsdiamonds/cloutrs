@@ -216,6 +216,9 @@ function smooth(seed: number, hour: number, step: number): number {
 	return a + (b - a) * u;
 }
 
+/** batas peluang pada kontrak: tidak pernah 0% atau 100% */
+const clampProb = (p: number): number => Math.min(0.98, Math.max(0.02, p));
+
 const r1 = (v: number): number => Math.round(v * 10) / 10;
 const r2 = (v: number): number => Math.round(v * 100) / 100;
 const r3 = (v: number): number => Math.round(v * 1000) / 1000;
@@ -279,29 +282,38 @@ interface Weights {
 }
 
 /** Bobot rata: dipakai lokasi tanpa verifikasi (jangkauan 'none'). */
-function equalWeights(): Weights {
+function equalWeights(models: readonly ModelDef[]): Weights {
 	const t: Record<string, number> = {};
 	const rain: Record<string, number> = {};
-	for (const m of MOCK_MODELS) {
-		t[m.id] = r3(1 / MOCK_MODELS.length);
-		rain[m.id] = r3(1 / MOCK_MODELS.length);
+	for (const m of models) {
+		t[m.id] = 1 / models.length;
+		rain[m.id] = 1 / models.length;
 	}
 	return { t, rain };
 }
 
-function weightsFor(loc?: Location): Weights {
-	if (loc?.coverage === 'none') return equalWeights();
+/** Model yang prakiraannya macet pada skenario 'frozen'. */
+const FROZEN_ID = 'gfs_global';
+const FROZEN_AGE_H = 50;
+
+const modelsIn = (o: Pick<FixtureOptions, 'frozen'>): ModelDef[] => (o.frozen ? MOCK_MODELS.filter((m) => m.id !== FROZEN_ID) : MOCK_MODELS);
+/** Model yang ikut gabungan: yang punya bobot. */
+const weighted = (w: Weights): ModelDef[] => MOCK_MODELS.filter((m) => m.id in w.rain);
+
+function weightsFor(o: Pick<FixtureOptions, 'frozen'>, loc?: Location): Weights {
+	const models = modelsIn(o);
+	if (loc?.coverage === 'none') return equalWeights(models);
 	const t: Record<string, number> = {};
 	const rain: Record<string, number> = {};
 	let st = 0;
 	let sr = 0;
-	for (const m of MOCK_MODELS) {
+	for (const m of models) {
 		t[m.id] = 1 / (0.6 + m.noise);
 		rain[m.id] = 1 / (0.5 + Math.abs(m.wet - 1) * 2 + m.noise * 0.3);
 		st += t[m.id];
 		sr += rain[m.id];
 	}
-	for (const m of MOCK_MODELS) {
+	for (const m of models) {
 		t[m.id] = r3(t[m.id] / st);
 		rain[m.id] = r3(rain[m.id] / sr);
 	}
@@ -318,7 +330,7 @@ function blendAt(s: Site, w: Weights, hour: number): Blend {
 	let t = 0;
 	let p = 0;
 	const vals: number[] = [];
-	for (const m of MOCK_MODELS) {
+	for (const m of weighted(w)) {
 		const tv = modelT(s, m, hour) - m.bias; // koreksi bias
 		vals.push(tv);
 		t += tv * w.t[m.id];
@@ -329,15 +341,27 @@ function blendAt(s: Site, w: Weights, hour: number): Blend {
 	return { t, precip: p, spread };
 }
 
-/** peluang hujan blok 3 jam yang dimulai pada `hour0` = porsi berbobot model >= ambang */
+/** peluang hujan blok 3 jam yang dimulai pada `hour0` = porsi berbobot model >= ambang, dalam batas kontrak */
 function rainProbBlock(s: Site, w: Weights, hour0: number): number {
 	let p = 0;
-	for (const m of MOCK_MODELS) {
+	for (const m of weighted(w)) {
 		let sum = 0;
 		for (let k = 1; k <= 3; k++) sum += modelP(s, m, hour0 + k);
 		if (sum >= 0.5) p += w.rain[m.id];
 	}
-	return Math.min(1, Math.max(0, p));
+	return clampProb(p);
+}
+
+/** Kategori BMKG simulasi untuk blok yang dimulai pada `hour0`; satu nilai yang sama di prakiraan dan perbandingan. */
+function bmkgRain(s: Site, hour0: number): 0 | 1 {
+	const truth = truthP(s, hour0 + 1) + truthP(s, hour0 + 2) + truthP(s, hour0 + 3);
+	return truth * (0.7 + rnd(s.seed + 71, hour0)) >= 0.5 ? 1 : 0;
+}
+
+/** Sama dengan frasa harian server; paling jauh "bisa hujan, bisa tidak" bila rentangnya tinggal satu blok. */
+function rainPhrase(p: number, singleBlock: boolean): string {
+	const pc = singleBlock ? Math.min(50, Math.round(p * 100)) : Math.round(p * 100);
+	return pc >= 60 ? 'kemungkinan besar hujan' : pc >= 20 ? 'bisa hujan, bisa tidak' : 'kemungkinan besar tidak hujan';
 }
 
 function confidenceAt(prob: number, spread: number): number {
@@ -355,9 +379,14 @@ export interface FixtureOptions {
 	now: number;
 	/** BMKG gagal (HTTP 403) */
 	bmkgDown?: boolean;
+	/** umpan peringatan dini gagal (HTTP 503) */
+	alertsDown?: boolean;
+	/** prakiraan satu model macet dan keluar dari gabungan */
+	frozen?: boolean;
 }
 
-function sourceHealth(now: number, bmkgDown: boolean): SourceHealth[] {
+function sourceHealth(o: FixtureOptions): SourceHealth[] {
+	const { now, bmkgDown = false, alertsDown = false } = o;
 	const gen = Math.floor(now / H) * H;
 	const out: SourceHealth[] = [
 		{
@@ -368,17 +397,27 @@ function sourceHealth(now: number, bmkgDown: boolean): SourceHealth[] {
 			last_success_at: bmkgDown ? gen - 26 * H : gen - 300,
 			last_attempt_at: gen - 300,
 			detail: bmkgDown ? 'HTTP 403' : null
+		},
+		{
+			id: 'bmkg_alerts',
+			label: 'Peringatan dini BMKG',
+			role: 'official',
+			state: alertsDown ? 'stale' : 'ok',
+			last_success_at: alertsDown ? gen - 5 * H : gen - 300,
+			last_attempt_at: gen - 300,
+			detail: alertsDown ? 'HTTP 503' : null
 		}
 	];
 	for (const m of MOCK_MODELS) {
+		const old = !!o.frozen && m.id === FROZEN_ID;
 		out.push({
 			id: m.id,
 			label: m.label,
 			role: 'model',
-			state: 'ok',
+			state: old ? 'stale' : 'ok',
 			last_success_at: gen - 240,
 			last_attempt_at: gen - 240,
-			detail: null
+			detail: old ? `prakiraan terakhirnya dibuat ${FROZEN_AGE_H} jam lalu, jadi tidak ikut gabungan` : null
 		});
 	}
 	for (const l of MOCK_LOCATIONS) {
@@ -399,13 +438,12 @@ function sourceHealth(now: number, bmkgDown: boolean): SourceHealth[] {
 function envelope<K extends GetKind>(kind: K, key: string, data: DataByKind[K], o: FixtureOptions): EnvelopeOf<K> {
 	const gen = Math.floor(o.now / H) * H + 120;
 	const generated = gen > o.now ? gen - H : gen;
-	const health: Health = o.bmkgDown
-		? {
-				state: 'degraded',
-				message: 'BMKG tidak bisa diambil (HTTP 403). Prakiraan gabungan dihitung dari model global saja.',
-				sources: sourceHealth(o.now, true)
-			}
-		: { state: 'ok', message: null, sources: sourceHealth(o.now, false) };
+	const problems = [
+		o.bmkgDown && 'BMKG tidak bisa diambil (HTTP 403). Prakiraan gabungan dihitung dari model global saja.',
+		o.alertsDown && 'Peringatan dini BMKG tidak bisa diambil (HTTP 503).',
+		o.frozen && 'Prakiraan GFS tertinggal dan tidak ikut gabungan.'
+	].filter((x): x is string => !!x);
+	const health: Health = { state: problems.length ? 'degraded' : 'ok', message: problems.join(' ') || null, sources: sourceHealth(o) };
 	return {
 		schema_version: 1,
 		kind,
@@ -464,7 +502,7 @@ function mapData(o: FixtureOptions): MapData {
 		now_index: 6,
 		points: MOCK_LOCATIONS.map((l) => {
 			const s = site(l);
-			const w = weightsFor(l);
+			const w = weightsFor(o, l);
 			const rain_prob: N[] = [];
 			const precip: N[] = [];
 			const t: N[] = [];
@@ -479,7 +517,7 @@ function mapData(o: FixtureOptions): MapData {
 				t.push(r1(b.t));
 				ws.push(r1(truthWs(s, h)));
 				wd.push(Math.round(truthWd(s, h)));
-				confidence.push(r2(confidenceAt(p, b.spread) * (l.verified ? 1 : 0.8)));
+				confidence.push(l.coverage === 'none' ? null : r2(confidenceAt(p, b.spread) * (l.verified ? 1 : 0.8)));
 			}
 			return { location_id: l.id, name: l.name, lat: l.lat, lon: l.lon, verified: l.verified, coverage: l.coverage, skill: skillFor(l), rain_prob, precip, t, ws, wd, confidence };
 		})
@@ -514,7 +552,8 @@ function observedNow(loc: Location, s: Site, h0: number): ObservedNow | null {
 
 function forecast(loc: Location, o: FixtureOptions): ForecastData {
 	const s = site(loc);
-	const w = weightsFor(loc);
+	const w = weightsFor(o, loc);
+	const models = modelsIn(o);
 	const none = loc.coverage === 'none';
 	const h0 = Math.floor(o.now / H);
 	const hourly: ForecastData['hourly'] = { times: [], t: [], rh: [], precip: [], ws: [], wd: [], tcc: [], rain_prob: [], confidence: [], t_spread: [], n_models: [] };
@@ -529,9 +568,9 @@ function forecast(loc: Location, o: FixtureOptions): ForecastData {
 		hourly.wd.push(Math.round(truthWd(s, h)));
 		hourly.tcc.push(Math.round(truthTcc(s, h)));
 		hourly.rain_prob.push(r2(p));
-		hourly.confidence.push(r2(confidenceAt(p, b.spread)));
+		hourly.confidence.push(none ? null : r2(confidenceAt(p, b.spread)));
 		hourly.t_spread.push(r2(b.spread));
-		hourly.n_models.push(MOCK_MODELS.length);
+		hourly.n_models.push(models.length);
 	}
 	const blocks: ForecastData['blocks_3h'] = { times: [], rain_prob: [], precip: [], confidence: [], bmkg_rain: [], bmkg_desc: [] };
 	const hasBmkg = loc.adm4 !== null && !o.bmkgDown;
@@ -544,80 +583,107 @@ function forecast(loc: Location, o: FixtureOptions): ForecastData {
 			sum += b.precip;
 			spread += b.spread / 3;
 		}
-		const truth = truthP(s, h + 1) + truthP(s, h + 2) + truthP(s, h + 3);
-		const bm: Bit = hasBmkg ? (truth * (0.7 + rnd(s.seed + 71, h)) >= 0.5 ? 1 : 0) : null;
+		const bm: Bit = hasBmkg ? bmkgRain(s, h) : null;
 		blocks.times.push(h * H);
 		blocks.rain_prob.push(r2(p));
 		blocks.precip.push(r1(sum));
-		blocks.confidence.push(r2(confidenceAt(p, spread)));
+		blocks.confidence.push(none ? null : r2(confidenceAt(p, spread)));
 		blocks.bmkg_rain.push(bm);
 		blocks.bmkg_desc.push(bm === null ? null : bm === 1 ? 'Hujan Ringan' : truthTcc(s, h) > 70 ? 'Berawan' : 'Cerah Berawan');
 	}
+	// Baris hari ini hanya mencakup blok 3 jam yang belum berakhir; semua angkanya milik rentang itu.
 	const daily: ForecastData['daily'] = [];
+	const votes: number[] = [];
 	const day0 = Math.floor((o.now + OFFSET) / 86400) * 86400 - OFFSET;
+	const dayName = (d: number): string => new Date((day0 + d * 86400 + OFFSET) * 1000).toISOString().slice(0, 10);
 	for (let d = 0; d < 3; d++) {
-		const from = day0 + d * 86400;
+		const to = day0 + (d + 1) * 86400;
+		const from = d === 0 ? blockStart(h0) * H : to - 86400;
+		const partial = to - from < 86400;
 		let tmin = Infinity;
 		let tmax = -Infinity;
 		let sum = 0;
-		let wetShare = 0;
-		for (let h = from / H + 1; h <= from / H + 24; h++) {
+		for (let h = from / H + 1; h <= to / H; h++) {
 			const b = blendAt(s, w, h);
 			tmin = Math.min(tmin, b.t);
 			tmax = Math.max(tmax, b.t);
 			sum += b.precip;
 		}
-		for (const m of MOCK_MODELS) {
+		let p = 0;
+		let yes = 0;
+		for (const m of models) {
 			let ms = 0;
-			for (let h = from / H + 1; h <= from / H + 24; h++) ms += modelP(s, m, h);
-			if (ms >= 1) wetShare += w.rain[m.id];
+			for (let h = from / H + 1; h <= to / H; h++) ms += modelP(s, m, h);
+			if (ms < 1) continue;
+			p += w.rain[m.id];
+			yes++;
 		}
-		const conf = confidenceAt(wetShare, 0.6);
-		const date = new Date((from + OFFSET) * 1000).toISOString().slice(0, 10);
+		if (!none) {
+			// tidak di bawah blok tertinggi dan tidak di atas jumlah blok; pada bobot rata batas ini tidak berlaku
+			const probs: number[] = [];
+			for (let h = from / H; h < to / H; h += 3) probs.push(rainProbBlock(s, w, h));
+			p = Math.max(Math.max(...probs), Math.min(p, probs.reduce((x, y) => x + y, 0)));
+		}
+		p = clampProb(p);
+		const phrase = rainPhrase(p, to - from <= 3 * H);
+		const conf = confidenceAt(p, 0.6);
+		votes.push(yes);
 		daily.push({
-			date,
+			date: dayName(d),
 			from,
-			to: from + 86400,
+			to,
 			t_min: r1(tmin),
 			t_max: r1(tmax),
 			precip: r1(sum),
-			rain_prob: r2(wetShare),
-			confidence: r2(conf),
+			rain_prob: r2(p),
+			confidence: none ? null : r2(conf),
 			confidence_label: none ? null : confLabel(conf),
-			text: wetShare >= 0.6 ? 'Hujan pada sore hingga malam' : wetShare >= 0.35 ? 'Berpeluang hujan lokal pada sore hari' : 'Umumnya berawan tanpa hujan berarti'
+			text: partial ? `Sisa hari ini ${phrase}.` : `${phrase.charAt(0).toUpperCase()}${phrase.slice(1)}.`
 		});
 	}
-	// kesimpulan: 12 jam ke depan
-	let maxP = 0;
-	let maxAt = h0;
-	let cSum = 0;
-	for (let i = 0; i <= 12; i++) {
-		if ((hourly.rain_prob[i] ?? 0) > maxP) {
-			maxP = hourly.rain_prob[i] ?? 0;
-			maxAt = h0 + i;
-		}
-		cSum += hourly.confidence[i] ?? 0;
-	}
-	const conf = (cSum / 13) * (loc.verified ? 1 : 0.8);
-	const lh = localHour(maxAt);
-	const text =
-		maxP >= 0.6
-			? `Kemungkinan besar hujan sekitar pukul ${String(lh).padStart(2, '0')}.00 WIB, peluang ${Math.round(maxP * 100)}%.`
-			: maxP >= 0.3
-				? `Ada peluang hujan (${Math.round(maxP * 100)}%) sekitar pukul ${String(lh).padStart(2, '0')}.00 WIB; sebagian model tidak sepakat.`
-				: `Kecil kemungkinan hujan dalam 12 jam ke depan (peluang tertinggi ${Math.round(maxP * 100)}%).`;
+	// hari keempat belum tercakup penuh oleh model mana pun: tanpa peluang, dengan sebabnya
+	daily.push({
+		date: dayName(3),
+		from: day0 + 3 * 86400,
+		to: day0 + 4 * 86400,
+		t_min: r1(s.base - s.amp),
+		t_max: r1(s.base + s.amp),
+		precip: null,
+		rain_prob: null,
+		confidence: null,
+		confidence_label: null,
+		text: 'Peluang hujan belum tersedia: kurang dari 2 model punya prakiraan yang lengkap.'
+	});
+	// kesimpulan membahas satu baris harian: hari ini, atau besok mulai pukul 20.00
+	const headAt = localHour(h0) >= 20 ? 1 : 0;
+	const head = daily[headAt];
+	const headP = head.rain_prob ?? 0;
+	const headPhrase = rainPhrase(headP, head.to - head.from <= 3 * H);
+	const word = headAt === 1 ? 'Besok' : head.to - head.from < 86400 ? 'Sisa hari ini' : 'Hari ini';
+	let top = -1;
+	blocks.times.forEach((t, j) => {
+		if (t >= head.from && t < head.to && (top < 0 || (blocks.rain_prob[j] ?? 0) > (blocks.rain_prob[top] ?? 0))) top = j;
+	});
+	const hh = (t: number): string => `${String(localHour(t / H)).padStart(2, '0')}.00`;
+	const peakText =
+		top >= 0 && (blocks.rain_prob[top] ?? 0) >= 0.4 && headPhrase !== 'kemungkinan besar tidak hujan'
+			? `, paling mungkin pukul ${hh(blocks.times[top])}–${hh(blocks.times[top] + 3 * H).replace('00.00', '24.00')} WIB`
+			: '';
+	const lo = Math.round(head.t_min ?? 0);
+	const hi = Math.round(head.t_max ?? 0);
+	const text = `${word} di ${loc.name.split(',')[0]} ${headPhrase} (${Math.round(headP * 100)}%)${peakText}; suhu ${lo === hi ? lo : `${lo}–${hi}`} °C. ${votes[headAt]} dari ${models.length} model memprakirakan hujan (≥ 1 mm).${none ? ` Verifikasi tidak tersedia di lokasi ini; angka di atas adalah rata-rata sederhana ${models.length} model cuaca.` : ''}`;
 	const bmNow = blocks.bmkg_desc.find((d) => d !== null) ?? null;
 	return {
 		location: loc,
 		observed_now: observedNow(loc, s, h0),
 		summary: {
 			text,
-			confidence: r2(conf),
 			// tanpa verifikasi tidak ada dasar untuk memberi label keyakinan
-			confidence_label: none ? null : confLabel(conf),
-			period_from: h0 * H,
-			period_to: (h0 + 12) * H,
-			sources: [...MOCK_MODELS.map((m) => m.id), ...(hasBmkg ? ['bmkg'] : [])],
+			confidence: head.confidence,
+			confidence_label: head.confidence_label,
+			period_from: head.from,
+			period_to: head.to,
+			sources: models.map((m) => m.id),
 			bmkg_text: hasBmkg ? bmNow : null,
 			confidence_status: 'experimental'
 		},
@@ -630,7 +696,7 @@ function forecast(loc: Location, o: FixtureOptions): ForecastData {
 
 function compare(loc: Location, o: FixtureOptions): CompareData {
 	const s = site(loc);
-	const w = weightsFor(loc);
+	const w = weightsFor(o, loc);
 	const h0 = Math.floor(o.now / H);
 	const from = h0 - 24;
 	const to = h0 + 72;
@@ -654,7 +720,7 @@ function compare(loc: Location, o: FixtureOptions): CompareData {
 
 	for (const m of MOCK_MODELS) {
 		const ms = hash(m.id);
-		const row: CompareSeries = { id: m.id, label: m.label, role: 'model', issued_at: (h0 - 3 - (ms % 4)) * H, in_blend: true, t: [], rh: [], precip: [], ws: [], wd: [], tcc: [], rain: noRain() };
+		const row: CompareSeries = { id: m.id, label: m.label, role: 'model', issued_at: (h0 - (m.id in w.rain ? 3 + (ms % 4) : FROZEN_AGE_H)) * H, in_blend: m.id in w.rain, t: [], rh: [], precip: [], ws: [], wd: [], tcc: [], rain: noRain() };
 		for (let h = from; h <= to; h++) {
 			row.t.push(r1(modelT(s, m, h)));
 			row.rh.push(Math.round(truthRh(s, h) + smooth(s.seed + ms + 3, h, 6) * 6));
@@ -668,17 +734,18 @@ function compare(loc: Location, o: FixtureOptions): CompareData {
 
 	const hasBmkg = loc.adm4 !== null && !o.bmkgDown;
 	if (loc.adm4 !== null) {
-		const row: CompareSeries = { id: 'bmkg', label: 'BMKG', role: 'official', issued_at: hasBmkg ? (h0 - 5) * H : null, in_blend: hasBmkg, t: nulls(), rh: nulls(), precip: nulls(), ws: nulls(), wd: nulls(), tcc: nulls(), rain: noRain() };
+		const row: CompareSeries = { id: 'bmkg', label: 'BMKG', role: 'official', issued_at: hasBmkg ? (h0 - 5) * H : null, in_blend: false, t: nulls(), rh: nulls(), precip: nulls(), ws: nulls(), wd: nulls(), tcc: nulls(), rain: noRain() };
 		if (hasBmkg) {
 			for (let h = from; h <= to; h++) {
-				if (localHour(h) % 3 !== 1) continue; // 00, 03, ... UTC
+				// satu entri per blok; jamnya bergeser antarpengambilan, di sini menjadi 5 jam di sekitar blok sekarang
+				if (localHour(h) % 3 !== (h <= h0 ? 0 : 2)) continue;
 				const i = h - from;
 				row.t[i] = Math.round(truthT(s, h) + 0.4);
 				row.rh[i] = Math.round(truthRh(s, h));
 				row.ws[i] = r1(truthWs(s, h));
 				row.wd[i] = Math.round(truthWd(s, h) / 45) * 45 % 360;
 				row.tcc[i] = Math.round(truthTcc(s, h));
-				row.rain[i] = truthP(s, h) + truthP(s, h + 1) + truthP(s, h + 2) >= 0.5 ? 1 : 0;
+				row.rain[i] = bmkgRain(s, blockStart(h));
 			}
 		}
 		series.push(row);
@@ -722,7 +789,7 @@ function compare(loc: Location, o: FixtureOptions): CompareData {
 	};
 	stripRow('blend', 'Gabungan Clout', 'blend', (h) => blendAt(s, w, h).precip, null);
 	if (loc.adm4 !== null) {
-		stripRow('bmkg', 'BMKG', 'official', null, (hb) => (hasBmkg ? (blockSum((h) => truthP(s, h), hb) * (0.7 + rnd(s.seed + 71, hb)) >= 0.5 ? 1 : 0) : null));
+		stripRow('bmkg', 'BMKG', 'official', null, (hb) => (hasBmkg ? bmkgRain(s, hb) : null));
 	}
 	for (const m of MOCK_MODELS) stripRow(m.id, m.label, 'model', (h) => modelP(s, m, h), null);
 	if (loc.station) {
@@ -752,7 +819,7 @@ function scores(loc: Location, o: FixtureOptions): ScoresData {
 	}
 	const src = loc.verified ? loc : findLoc(loc.weights_from ?? '') ?? loc;
 	const s = site(src);
-	const w = weightsFor();
+	const w = weightsFor(o);
 	const day0 = Math.floor((o.now + OFFSET) / 86400) * 86400 - OFFSET;
 	const buckets: ScoresData['buckets'] = (['d0', 'd1', 'd2'] as const).map((lead, li) => {
 		const pen = 1 + li * 0.14;
@@ -781,7 +848,7 @@ function scores(loc: Location, o: FixtureOptions): ScoresData {
 		rows.push(mk('blend', 'Gabungan Clout', 'blend', r2(0.86 * pen), 0.05, r2(0.71 / pen), r3(0.098 * pen), false, null, null));
 		for (const m of MOCK_MODELS) {
 			const j = rnd(s.seed + hash(m.id), 7) * 0.2;
-			rows.push(mk(m.id, m.label, 'model', r2((0.85 + m.noise * 0.35 + Math.abs(m.bias) * 0.55 + j) * pen), r2(m.bias), r2((0.66 - Math.abs(m.wet - 1) * 0.35 - j * 0.3) / pen), r3((0.115 + Math.abs(m.wet - 1) * 0.12 + j * 0.1) * pen), true, w.t[m.id], w.rain[m.id]));
+			rows.push(mk(m.id, m.label, 'model', r2((0.85 + m.noise * 0.35 + Math.abs(m.bias) * 0.55 + j) * pen), r2(m.bias), r2((0.66 - Math.abs(m.wet - 1) * 0.35 - j * 0.3) / pen), r3((0.115 + Math.abs(m.wet - 1) * 0.12 + j * 0.1) * pen), m.id in w.rain, w.t[m.id] ?? 0, w.rain[m.id] ?? 0));
 		}
 		if (src.adm4 !== null) {
 			rows.push(mk('bmkg', 'BMKG', 'official', r2(1.24 * pen), 0.4, r2(0.58 / pen), null, false, null, null));
@@ -800,7 +867,7 @@ function scores(loc: Location, o: FixtureOptions): ScoresData {
 		rain_base_rate: 0.43,
 		buckets,
 		notes: [
-			'Hujan harian = ada laporan RA/DZ/TS di METAR pada hari itu.',
+			'Hujan harian = ada laporan hujan atau gerimis (RA/DZ) di METAR pada hari itu.',
 			...(loc.verified ? [] : [`Lokasi ini belum punya stasiun observasi. Skor diambil dari ${src.name} (${src.station?.icao ?? '?'}).`])
 		]
 	};
@@ -818,7 +885,7 @@ function history(loc: Location, o: FixtureOptions): HistoryData {
 	};
 	if (!loc.station) return empty;
 	const s = site(loc);
-	const w = weightsFor();
+	const w = weightsFor(o);
 	const day0 = Math.floor((o.now + OFFSET) / 86400) * 86400 - OFFSET;
 	const days: HistoryData['days'] = [];
 	let sb = 0;
@@ -839,7 +906,7 @@ function history(loc: Location, o: FixtureOptions): HistoryData {
 			tmax = Math.max(tmax, t);
 			wet += truthP(s, h);
 		}
-		for (const m of MOCK_MODELS) {
+		for (const m of modelsIn(o)) {
 			let ms = 0;
 			for (let h = from / H + 1; h <= from / H + 24; h++) ms += modelP(s, m, h + 2);
 			if (ms >= 1) share += w.rain[m.id];
@@ -901,6 +968,8 @@ function history(loc: Location, o: FixtureOptions): HistoryData {
 }
 
 function alerts(o: FixtureOptions): AlertsData {
+	// umpannya gagal dibaca: daftarnya kosong, dan hanya `bmkg_alerts` di health yang membedakannya dari "tidak ada peringatan"
+	if (o.alertsDown) return { alerts: [] };
 	const h0 = Math.floor(o.now / H) * H;
 	return {
 		alerts: [
@@ -969,9 +1038,14 @@ function aiContext(loc: Location, o: FixtureOptions, configured: boolean): AiCon
 		configured,
 		chips: [
 			{ label: 'Lokasi', value: loc.name },
-			{ label: 'Rentang', value: '72 jam ke depan' },
+			{ label: 'Kesimpulan', value: f.summary.text },
+			...f.daily
+				.filter((d) => d.rain_prob !== null)
+				.map((d) => ({
+					label: `Prakiraan ${d.date}${d.to - d.from < 86400 ? ` mulai pukul ${String(localHour(d.from / H)).padStart(2, '0')}.00 WIB` : ''}`,
+					value: `hujan ${Math.round((d.rain_prob ?? 0) * 100)}%`
+				})),
 			{ label: 'Sumber data', value: `${f.summary.sources.length} sumber data dalam Gabungan Clout` },
-			{ label: 'Peluang hujan 12 jam', value: `${Math.round(Math.max(...f.hourly.rain_prob.slice(0, 13).map((v) => v ?? 0)) * 100)}%` },
 			{ label: 'Keyakinan', value: f.summary.confidence_label ?? 'tidak tersedia' },
 			{ label: 'Bobot', value: f.weights.basis === 'verified' ? `verifikasi ${f.weights.n_days} hari` : f.weights.basis === 'borrowed' ? 'pinjaman, belum terverifikasi' : 'rata-rata sederhana, verifikasi tidak tersedia' }
 		]

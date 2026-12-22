@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ConfidenceCheck, ScoreRow } from '../src/lib/api/types';
-import { baseRateRegime, blendStanding, cellMark, columnMarks, confidenceVerdict, groupRows, leadForReading, standing, wilson } from '../src/lib/util/scores';
+import { baseRateRegime, blendStanding, cellMark, columnMarks, confidenceVerdict, groupRows, leadForReading, roundTo, standing, wilson } from '../src/lib/util/scores';
+import { num } from '../src/lib/util/format';
 import { pillState, type PillInput } from '../src/lib/util/status';
 
 const row = (id: string, role: ScoreRow['role'], over: Partial<ScoreRow> = {}): ScoreRow => ({
@@ -79,6 +80,22 @@ describe('papan skor', () => {
 		expect(standing(0.123, 0.117, 'low', 3)).toBe('worse');
 		expect(standing(0.81, 0.71, 'high', 2)).toBe('better');
 		expect(standing(null, 1, 'low', 2)).toBeNull();
+		// 0,1825 tercetak 0,183; selisihnya harus dihitung dari angka itu
+		expect(roundTo(0.1825, 3)).toBe(0.183);
+	});
+
+	it('pembulatan sama dengan angka yang tercetak, juga untuk setengah yang negatif', () => {
+		expect([-1.155, -0.235, -1.005, 0.285, 1.015].map((v) => roundTo(v, 2))).toEqual([-1.16, -0.24, -1.01, 0.29, 1.02]);
+		expect(roundTo(1e-7, 2)).toBe(0);
+		expect(roundTo(1234.5, 0)).toBe(1235);
+		for (const digits of [2, 3] as const) {
+			const off: number[] = [];
+			for (let i = -25000; i <= 25000; i++) {
+				const v = i / 10000;
+				if (num(v, digits).replace(/^-(?=[0,]+$)/, '') !== num(roundTo(v, digits) + 0, digits).replace(/^-(?=[0,]+$)/, '')) off.push(v);
+			}
+			expect(off).toEqual([]);
+		}
 	});
 });
 

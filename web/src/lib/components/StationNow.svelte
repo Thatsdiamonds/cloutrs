@@ -4,6 +4,7 @@
 -->
 <script lang="ts">
 	import type { ForecastData } from '../api/types';
+	import { rainProb } from '../copy';
 	import { app } from '../state/app.svelte';
 	import { compassLong, hourOfReport } from '../util/card';
 	import { kmh, num, pct, temp } from '../util/format';
@@ -26,7 +27,7 @@
 		const i = hourOfReport(f.hourly.times, o.at);
 		if (i < 0) return null;
 		const h = f.hourly;
-		const parts = [h.t[i] != null && temp(h.t[i]), h.rain_prob[i] != null && `peluang hujan blok itu ${pct(h.rain_prob[i])}`, app.variable === 'angin' && h.ws[i] != null && kmh(h.ws[i])];
+		const parts = [h.t[i] != null && temp(h.t[i]), h.rain_prob[i] != null && `${rainProb(f.weights.basis).name} blok itu ${pct(h.rain_prob[i])}`, app.variable === 'angin' && h.ws[i] != null && kmh(h.ws[i])];
 		return parts.filter(Boolean).join(' · ') || null;
 	});
 </script>

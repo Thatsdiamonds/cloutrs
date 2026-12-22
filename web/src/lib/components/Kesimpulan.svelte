@@ -1,14 +1,16 @@
 <!--
   Kartu kesimpulan. Urutannya mengikuti pertanyaan pembaca: ada peringatan resmi? akan hujan? kapan
   dan seberapa banyak? seyakin apa? apakah BMKG sependapat? Asal-usul angka menyusul paling bawah.
-  Setiap peluang disebut bersama rentang waktunya, karena peluang sehari dan per blok 3 jam berbeda.
+  Setiap peluang disebut bersama rentang waktunya, karena peluang harian dan per blok 3 jam berbeda,
+  dan angka hari ini hanya mencakup jam yang tersisa.
 -->
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import { COVERAGE, coverageLine, MAP_TIME, PICK, TERMS } from '../copy';
+	import { COVERAGE, coverageLine, MAP_TIME, PICK, rainProb, rainProbMeaning, TERMS } from '../copy';
+	import type { ForecastDay } from '../api/types';
 	import { app } from '../state/app.svelte';
 	import { panelStatus } from '../state/panel';
-	import { blockIndexNow, blockIndexOfStamp, blockViews, bmkgDiffers, bmkgOutlook, bmkgPhrase, clockRange, compassLong, currentHeadline, dayAt, relativeDay } from '../util/card';
+	import { blockIndexNow, blockIndexOfStamp, blockViews, bmkgDiffers, bmkgOutlook, bmkgPhrase, clockRange, comparedChance, compassLong, currentHeadline, dayAt, isPartialDay, relativeDay, tempRange } from '../util/card';
 	import { kmh, num, pct, temp } from '../util/format';
 	import { fmtDayClock, fmtIsoDate, zoneLabel } from '../util/time';
 	import { blockLabel, nearestSample } from '../util/timepos';
@@ -32,7 +34,14 @@
 	const days = $derived((f?.daily ?? []).filter((d) => d.to > app.now && d.rain_prob !== null).slice(0, 4));
 	/** hari yang dibicarakan kalimat kesimpulan */
 	const headDay = $derived(f ? dayAt(f.daily, f.summary.period_from) : null);
-	const headName = $derived(headDay ? (relativeDay(headDay, app.now) ?? fmtIsoDate(headDay.date)) : '');
+	const headPartial = $derived(headDay !== null && isPartialDay(headDay));
+	const headName = $derived(headDay ? `${headPartial ? 'sisa ' : ''}${dayWord(headDay)}` : '');
+	const basis = $derived(f?.weights.basis ?? 'equal');
+	const probStation = $derived((loc?.station ?? loc?.nearest_station)?.name.split(',')[0] ?? null);
+
+	function dayWord(d: ForecastDay): string {
+		return relativeDay(d, app.now) ?? fmtIsoDate(d.date);
+	}
 
 	/** kalimat server, dengan "Besok" atau "Hari ini" menurut jam perangkat sekarang */
 	const headline = $derived(f ? currentHeadline(f.summary.text, f.summary.period_from, app.forecast.env?.generated_at ?? app.now, app.now, app.offsetS) : '');
@@ -67,6 +76,7 @@
 		(f?.daily ?? [])
 			.filter((d) => d.to > app.now)
 			.map((d) => {
+				// seluruh rentang baris itu masih di depan; untuk sisa hari rentangnya sendiri lebih pendek dari 24 jam
 				const o = bmkgOutlook(blocks, d.from, d.to);
 				const whole = blocks.some((b) => b.from === d.from);
 				return { d, o, whole, differs: o !== null && bmkgDiffers(o, d.rain_prob, whole) };
@@ -75,7 +85,6 @@
 	const official = $derived(outlooks.find((x) => x.d === headDay) ?? outlooks[0] ?? null);
 	const clash = $derived(outlooks.find((x) => x.differs) ?? null);
 	const differs = $derived(new Set(outlooks.filter((x) => x.differs).map((x) => x.d.date)));
-	const dayWord = (d: NonNullable<typeof official>['d']): string => relativeDay(d, app.now) ?? fmtIsoDate(d.date);
 
 	/* ---------- suhu dan angin ---------- */
 	const lead = $derived.by(() => {
@@ -85,7 +94,7 @@
 		const what = app.variable;
 		if (!app.coversNow(h.times)) return `Prakiraan ${what} yang tersimpan berakhir ${fmtDayClock(h.times[h.times.length - 1], app.offsetS)} ${zone}; angka untuk jam ini tidak tersedia.`;
 		if (what === 'suhu') {
-			const range = headDay && headDay.t_min !== null ? `; ${headName} ${num(headDay.t_min, 0)}–${num(headDay.t_max, 0)} °C` : '';
+			const range = headDay && headDay.t_min !== null ? `; ${headName} ${tempRange(headDay.t_min, headDay.t_max)}` : '';
 			return `Prakiraan suhu jam ini ${temp(h.t[i] ?? null)}${range}.`;
 		}
 		const wd = h.wd[i] ?? null;
@@ -140,7 +149,7 @@
 		{/if}
 		{#if headDay && headDay.rain_prob !== null}
 			<p class="fine">
-				{pct(headDay.rain_prob)} = peluang hujan kapan saja {headName} (≥ 1 mm), sehari penuh; bukan per jam.
+				{rainProbMeaning(basis, pct(headDay.rain_prob), `${dayWord(headDay)}, ${clockRange(headDay.from, headDay.to, app.offsetS)}`, probStation)}
 			</p>
 		{/if}
 
@@ -149,7 +158,7 @@
 				<ConfidenceBadge label={f.summary.confidence_label} value={f.summary.confidence} {experimental} />
 				{#if experimental}
 					<span class="fine">
-						Label ini belum terbukti membedakan prakiraan yang tepat dari yang meleset.
+						{headPartial ? 'Belum terbukti membedakan prakiraan yang tepat dari yang meleset; belum diuji untuk sisa hari.' : 'Label ini belum terbukti membedakan prakiraan yang tepat dari yang meleset.'}
 						{#if loc.coverage === 'observed'}
 							<a href="{resolve('/riwayat')}{mergeSearch('', app.urlParams)}#keyakinan-h">Lihat hasil ujinya</a>
 						{/if}
@@ -162,7 +171,7 @@
 			{#if official?.o}
 				<p>
 					<strong>Prakiraan resmi BMKG</strong>
-					{dayWord(official.d)}{official.whole && official.o.complete ? '' : `, ${clockRange(official.o.from, official.o.to, app.offsetS)}`}: {bmkgPhrase(official.o, app.offsetS, zone)}.
+					{dayWord(official.d)}{official.whole && official.o.complete && !isPartialDay(official.d) ? '' : `, ${clockRange(official.o.from, official.o.to, app.offsetS)}`}: {bmkgPhrase(official.o, app.offsetS, zone)}.
 				</p>
 			{:else}
 				<p><strong>Prakiraan resmi BMKG</strong>{official ? ` ${dayWord(official.d)}` : ''} belum tersedia.</p>
@@ -171,7 +180,7 @@
 				<p class="clash">
 					<strong>Berbeda dari {TERMS.blend}</strong> untuk {dayWord(clash.d)}:
 					{clash === official ? '' : `BMKG ${bmkgPhrase(clash.o, app.offsetS, zone)}, `}{TERMS.blend}
-					{clash.whole && clash.o.complete ? `${pct(clash.d.rain_prob)} sehari` : `paling tinggi ${pct(clash.o.blendMax)} per blok 3 jam`}. Belum bisa dinilai mana
+					{comparedChance(clash.o, clash.d, clash.whole)}. Belum bisa dinilai mana
 					yang lebih tepat; untuk keperluan resmi, rujuk BMKG.
 				</p>
 			{/if}
@@ -181,6 +190,7 @@
 			<BlockStrip
 				{blocks}
 				variable={app.variable}
+				{basis}
 				offsetS={app.offsetS}
 				selected={selectedT === null ? -1 : blockIndexOfStamp(blocks, selectedT)}
 				current={blockIndexNow(blocks, app.now)}
@@ -191,7 +201,7 @@
 		{#if atMap}
 			<p class="atmap tnum">
 				<span>
-					{#if app.mapMissesSelection && app.cursorT !== null}{MAP_TIME.missing(`${fmtDayClock(app.cursorT, app.offsetS)} ${zone}`)}{' '}{/if}<strong>Di peta</strong>{app.mapMissesSelection ? ' sekarang' : ''}, blok {blockLabel(atMap.t, app.offsetS)}: hujan {pct(atMap.prob)} · {temp(atMap.temp)}{app.variable === 'angin'
+					{#if app.mapMissesSelection && app.cursorT !== null}{MAP_TIME.missing(`${fmtDayClock(app.cursorT, app.offsetS)} ${zone}`)}{' '}{/if}<strong>Di peta</strong>{app.mapMissesSelection ? ' sekarang' : ''}, blok {blockLabel(atMap.t, app.offsetS)}: {basis === 'equal' ? rainProb(basis).name : 'hujan'} {pct(atMap.prob)} · {temp(atMap.temp)}{app.variable === 'angin'
 						? ` · angin ${kmh(atMap.ws)}${atMap.wd !== null ? ` dari ${compassLong(atMap.wd)}` : ''}`
 						: ''}
 				</span>
@@ -202,11 +212,11 @@
 
 		{#if days.length > 0}
 			<div class="daily">
-				<DayRows {days} hourly={f.hourly} {blocks} variable={app.variable} offsetS={app.offsetS} nowS={app.now} {selectedT} {experimental} {differs} onselect={select} />
+				<DayRows {days} hourly={f.hourly} {blocks} variable={app.variable} {basis} offsetS={app.offsetS} nowS={app.now} {selectedT} {experimental} {differs} onselect={select} />
 			</div>
 		{/if}
 
-		<div class="basis"><NumberBasis {f} /></div>
+		<div class="basis"><NumberBasis {f} {blocks} /></div>
 	{/if}
 </Panel>
 

@@ -2,7 +2,7 @@
   Hujan per blok 3 jam pada sumbu waktu timeline. Dua besaran, dua bentuk, supaya tidak pernah
   dibandingkan lewat gelap-terang yang sama:
 
-    peluang hujan Gabungan Clout (%)  : batang, tingginya = peluang, angkanya dicetak
+    peluang hujan Gabungan Clout (%)  : batang, tingginya = peluang, angkanya dicetak; tanpa kalibrasi = porsi model
     suara model                       : berapa model cuaca yang memprakirakan hujan
     takaran (mm per 3 jam)            : kotak pada ramp biru, satu baris per sumber
 
@@ -10,8 +10,8 @@
   berbingkai, bukan warna takaran.
 -->
 <script lang="ts">
-	import type { CompareData, N, RainStripRow } from '../api/types';
-	import { TERMS } from '../copy';
+	import type { CompareData, N, RainStripRow, WeightBasis } from '../api/types';
+	import { rainProb, TERMS, VALIDATION } from '../copy';
 	import { frameCells, type FrameCell, type TimeMarks } from '../util/axis';
 	import { num } from '../util/format';
 	import { BLOCK_S, RAIN_MM_LEGEND, rainMmClass, shortLabel, type RainVote } from '../util/series';
@@ -23,6 +23,8 @@
 		rows: RainStripRow[];
 		/** peluang hujan gabungan per blok; null bila payload tidak membawanya */
 		prob: ReadonlyArray<N> | null;
+		/** menentukan arti angka peluangnya */
+		basis: WeightBasis;
 		/** suara model per blok; null bila tidak ada baris model */
 		votes: RainVote[] | null;
 		marks: TimeMarks;
@@ -34,8 +36,9 @@
 		focusId: string | null;
 		primary: boolean;
 	}
-	let { strip, rows, prob, votes, marks, trackPx, readBlock, focusId, primary }: Props = $props();
+	let { strip, rows, prob, basis, votes, marks, trackPx, readBlock, focusId, primary }: Props = $props();
 
+	const words = $derived(rainProb(basis));
 	/** tinggi jalur angka di atas batang peluang, px */
 	const NUM_H = 12;
 
@@ -58,8 +61,8 @@
 
 <div class="grid">
 	{#if prob}
-		<p class="cap">Peluang hujan menurut {TERMS.blend}, % per blok 3 jam. Tinggi batang = peluang.</p>
-		<LaneRow label="Peluang %" title="Peluang hujan {TERMS.blend} per blok 3 jam" {marks} height={probH} lead>
+		<p class="cap" title={words.explain}>{words.block}, % menurut {TERMS.blend}.{basis === 'equal' ? '' : ` ${VALIDATION.blocksHigh}`}</p>
+		<LaneRow label={basis === 'equal' ? 'Porsi %' : 'Peluang %'} title="{words.block}, {TERMS.blend}" {marks} height={probH} lead>
 			<i class="guide" style:top="{NUM_H + (probH - NUM_H) / 2}px" aria-hidden="true"></i>
 			{#each blocks as b (b.j)}
 				{const p = $derived(prob[b.j] ?? null)}

@@ -20,9 +20,16 @@ export function atLeastAsGood(a: number, b: number, dir: Better): boolean {
 	return a === b || isBetter(a, b, dir);
 }
 
-const roundTo = (v: number, digits: number): number => {
-	const f = 10 ** digits;
-	return Math.round(v * f) / f;
+const rounders = new Map<number, Intl.NumberFormat>();
+
+/**
+ * Nilai pada ketelitian yang tercetak, supaya selisih dan tanda cocok dengan tabelnya. Dibulatkan oleh
+ * pemformat yang sama dengan `num()`: `Math.round(v * 100)` meleset pada 1,015 dan pada setengah yang negatif.
+ */
+export const roundTo = (v: number, digits: number): number => {
+	let f = rounders.get(digits);
+	if (!f) rounders.set(digits, (f = new Intl.NumberFormat('en-US', { maximumFractionDigits: digits, useGrouping: false })));
+	return Number(f.format(v));
 };
 
 export type Standing = 'better' | 'worse' | 'equal';

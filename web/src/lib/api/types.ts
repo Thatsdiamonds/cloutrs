@@ -210,6 +210,7 @@ export interface ForecastData {
 		text: string;
 		confidence: N;
 		confidence_label: ConfidenceLabel | null;
+		/** sama dengan `from`/`to` baris `daily` yang dibahas kalimatnya */
 		period_from: number;
 		period_to: number;
 		sources: string[];
@@ -250,11 +251,14 @@ export interface ForecastData {
 
 export interface ForecastDay {
 	date: string;
+	/** awal rentang baris ini; untuk hari ini bisa lebih lambat dari 00.00. Semua angka di baris ini milik `from`..`to` */
 	from: number;
+	/** selalu 24.00 WIB; `to - from` < 86400 berarti baris ini hanya sisa hari */
 	to: number;
 	t_min: N;
 	t_max: N;
 	precip: N;
+	/** peluang hujan tercatat di stasiun kapan saja di rentang itu; pada `weights.basis` 'equal' porsi model; null bila kurang dari 2 model lengkap */
 	rain_prob: N;
 	confidence: N;
 	confidence_label: ConfidenceLabel | null;
@@ -282,7 +286,7 @@ export interface RainStripRow {
 	role: SeriesRole;
 	precip: N[];
 	rain: Bit[];
-	/** peluang hujan per blok; hanya ada pada baris gabungan (opsional) */
+	/** peluang hujan tercatat per blok (porsi model bila tanpa kalibrasi); hanya ada pada baris gabungan (opsional) */
 	prob: N[] | null;
 }
 
@@ -330,6 +334,7 @@ export interface ScoreRow {
 	id: string;
 	label: string;
 	role: ScoreRole;
+	/** false pada baris model = keluar dari gabungan; `weight_t` dan `weight_rain`-nya 0 */
 	in_blend: boolean;
 	n_hours: number;
 	t_mae: N;

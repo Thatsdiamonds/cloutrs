@@ -1,12 +1,13 @@
 <!--
   Ringkasan per hari: kapan dan seberapa banyak. Tiap baris adalah tombol yang memindahkan waktu
-  terpilih ke jam paling menonjol pada hari itu. Hari yang prakiraannya belum utuh tidak ditampilkan.
+  terpilih ke jam paling menonjol pada hari itu. Baris hari ini hanya mencakup jam yang tersisa begitu
+  blok pertamanya lewat. Hari yang prakiraannya belum utuh tidak ditampilkan.
 -->
 <script lang="ts">
-	import type { ForecastData, ForecastDay } from '../api/types';
-	import { TERMS } from '../copy';
+	import type { ForecastData, ForecastDay, WeightBasis } from '../api/types';
+	import { rainProb, TERMS } from '../copy';
 	import type { Variable } from '../state/app.svelte';
-	import { amountText, blockStamp, clockInDay, clockRange, compassLong, dailyRainCategory, peakBlock, peakHour, relativeDay, PEAK_MIN_PROB, type BlockView } from '../util/card';
+	import { amountText, blockStamp, clockInDay, clockRange, compassLong, dailyRainCategory, isPartialDay, peakHour, rainPeakNote, relativeDay, tempRange, type BlockView } from '../util/card';
 	import { num, pct } from '../util/format';
 	import { fmtIsoDate } from '../util/time';
 	import ConfidenceBadge from './ConfidenceBadge.svelte';
@@ -16,6 +17,8 @@
 		hourly: ForecastData['hourly'];
 		blocks: BlockView[];
 		variable: Variable;
+		/** menentukan arti kolom peluang */
+		basis: WeightBasis;
 		offsetS: number;
 		nowS: number;
 		/** waktu terpilih; null selama mengikuti "sekarang" */
@@ -26,15 +29,20 @@
 		/** null = kembali mengikuti "sekarang" */
 		onselect: (t: number | null) => void;
 	}
-	let { days, hourly, blocks, variable, offsetS, nowS, selectedT, experimental, differs, onselect }: Props = $props();
+	let { days, hourly, blocks, variable, basis, offsetS, nowS, selectedT, experimental, differs, onselect }: Props = $props();
 
 	// label keyakinan harian hanya berbicara tentang hujan
 	const hasConf = $derived(variable === 'hujan' && days.some((d) => d.confidence_label !== null));
+
+	const probCopy = $derived(rainProb(basis));
 
 	const rows = $derived(
 		days.map((d) => {
 			const rel = relativeDay(d, nowS);
 			const today = rel === 'hari ini';
+			const partial = isPartialDay(d);
+			// blok yang lewat sejak payload dibuat tidak ikut dibaca, padahal angka harinya masih mencakupnya
+			const cut = today && !blocks.some((b) => b.from === d.from);
 			// tanpa jam yang menonjol: tengah hari, atau "sekarang" untuk hari ini
 			let target: number | null = today ? null : d.from + 12 * 3600;
 			let what: string;
@@ -42,30 +50,27 @@
 			if (variable === 'hujan') {
 				const amount = amountText(d.precip);
 				what = amount ?? 'takaran belum tersedia';
-				const peak = peakBlock(blocks, d.from, d.to);
-				if (peak && peak.prob >= PEAK_MIN_PROB) {
-					target = blockStamp(peak.from);
-					when = `${today ? 'sisa hari ini ' : ''}terutama ${clockRange(peak.from, peak.to, offsetS)}${peak.until > peak.to ? ` (sama tinggi s.d. ${clockInDay(peak.until, d.to, offsetS)})` : ''}`;
-				} else if (peak) {
-					when = `${today ? 'sisa hari ini' : 'tiap blok'} paling tinggi ${pct(peak.prob)}${today ? ' per blok' : ''}`;
-				}
+				const note = rainPeakNote(blocks, d, cut, offsetS);
+				when = note.text;
+				if (note.peak) target = blockStamp(note.peak.from);
 			} else {
 				const top = peakHour(hourly.times, variable === 'suhu' ? hourly.t : hourly.ws, today ? nowS : d.from, d.to);
 				if (top) target = top.t;
-				const lead = today ? 'sisa hari ini tertinggi' : 'tertinggi';
+				const lead = cut ? 'mulai sekarang tertinggi' : 'tertinggi';
 				if (!top) what = 'belum tersedia';
 				else if (variable === 'suhu') what = `${lead} ${num(top.v, 0)} °C`;
 				else what = `${lead} ${num(top.v, 0)} km/jam${hourly.wd[top.i] != null ? ` dari ${compassLong(hourly.wd[top.i])}` : ''}`;
 				if (top) when = `pukul ${clockInDay(top.t, d.to, offsetS)}`;
 			}
-			const category = variable === 'hujan' ? dailyRainCategory(d.precip) : null;
+			// batas kategori BMKG berlaku untuk takaran 24 jam, bukan untuk sisa hari
+			const category = variable === 'hujan' && !partial ? dailyRainCategory(d.precip) : null;
 			return {
 				d,
 				target,
 				what,
 				when,
-				name: today ? 'Hari ini' : rel === 'besok' ? 'Besok' : fmtIsoDate(d.date),
-				title: `${fmtIsoDate(d.date, true)}${category ? `: ${category} menurut takaran model` : ''}. Klik untuk menampilkannya di peta.`,
+				name: partial ? 'Sisa hari ini' : today ? 'Hari ini' : rel === 'besok' ? 'Besok' : fmtIsoDate(d.date),
+				title: `${fmtIsoDate(d.date, true)}${partial ? `, ${clockRange(d.from, d.to, offsetS)}` : ''}${category ? `: ${category} menurut takaran model` : ''}. Klik untuk menampilkannya di peta.`,
 				pressed: selectedT !== null && selectedT > d.from && selectedT <= d.to
 			};
 		})
@@ -76,7 +81,7 @@
 	<div class="head" aria-hidden="true">
 		<span>Per hari</span>
 		<span>Suhu</span>
-		<span>Hujan ≥ 1 mm</span>
+		<span title={probCopy.explain}>{probCopy.head}</span>
 		<span>{variable === 'hujan' ? 'Takaran model (tidak diverifikasi)' : variable === 'suhu' ? 'Terpanas' : 'Angin terkencang'}</span>
 		{#if hasConf}<span>Keyakinan {#if experimental}<br />({TERMS.experimental}){/if}</span>{/if}
 	</div>
@@ -85,9 +90,9 @@
 			<li>
 				<button type="button" aria-pressed={r.pressed} title={r.title} onclick={() => onselect(r.target)}>
 					<span class="name">{r.name}</span>
-					<span class={['tnum', { lead: variable === 'suhu' }]}><span class="sr-only">suhu{' '}</span>{num(r.d.t_min, 0)}–{num(r.d.t_max, 0)} °C</span>
+					<span class={['tnum', { lead: variable === 'suhu' }]}><span class="sr-only">suhu{' '}</span>{tempRange(r.d.t_min, r.d.t_max)}</span>
 					<span class={['prob tnum', { lead: variable === 'hujan' }]}>
-						<span class="bar" style:--p={r.d.rain_prob ?? 0} aria-hidden="true"></span><span class="sr-only">peluang hujan sehari{' '}</span>{pct(r.d.rain_prob)}
+						<span class="bar" style:--p={r.d.rain_prob ?? 0} aria-hidden="true"></span><span class="sr-only">{probCopy.name}{' '}</span>{pct(r.d.rain_prob)}
 					</span>
 					<span class="what tnum">
 						{r.what}{#if r.when}<span class="when">, {r.when}</span>{/if}

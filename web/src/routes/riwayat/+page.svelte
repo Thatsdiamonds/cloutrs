@@ -10,12 +10,12 @@
 	import type { HistoryDay, N, Outcome } from '../../lib/api/types';
 	import LineChart, { type ChartSeries } from '../../lib/components/LineChart.svelte';
 	import Panel from '../../lib/components/Panel.svelte';
-	import { cap, COVERAGE, TERMS } from '../../lib/copy';
+	import { cap, COVERAGE, TERMS, VALIDATION } from '../../lib/copy';
 	import { app } from '../../lib/state/app.svelte';
 	import { panelStatus } from '../../lib/state/panel';
 	import { AXIS_L, AXIS_R, framePos, timeSplits } from '../../lib/util/axis';
 	import { num, pct } from '../../lib/util/format';
-	import { confidenceVerdict, MIN_CHECK_DAYS, standing, type Better, type CheckRow, type Standing } from '../../lib/util/scores';
+	import { confidenceVerdict, MIN_CHECK_DAYS, roundTo, standing, type Better, type CheckRow, type Standing } from '../../lib/util/scores';
 	import { fmtDayMonth, fmtIsoDate, fmtStamp } from '../../lib/util/time';
 	import { mergeSearch } from '../../lib/util/urlstate';
 
@@ -97,7 +97,7 @@
 		const st = against(r);
 		if (st === null || r.blend === null || r.single === null) return '–';
 		if (st === 'equal') return STANDING_TEXT.equal;
-		const d = Number(r.blend.toFixed(r.digits)) - Number(r.single.toFixed(r.digits));
+		const d = roundTo(r.blend, r.digits) - roundTo(r.single, r.digits);
 		return `${d > 0 ? '+' : '−'}${num(Math.abs(d), r.digits)} ${STANDING_TEXT[st]}`;
 	}
 	const pair = (r: TotalRow): string => `${r.short} ${num(r.blend, r.digits)} dan ${num(r.single, r.digits)}`;
@@ -141,7 +141,7 @@
 		}
 		return {
 			head: v.complete ? 'urutannya sesuai' : 'sesuai untuk sebagian label',
-			body: `${cap(chain(v.rows))}, dan rentangnya terpisah.${v.complete ? '' : ' Label lain belum punya cukup hari.'} Label tetap ditandai eksperimental sampai hasilnya sama di semua stasiun.`
+			body: `${cap(chain(v.rows))}, dan rentangnya terpisah.${v.complete ? '' : ' Label lain belum punya cukup hari.'} Itu baru satu stasiun dan satu jarak prakiraan: label tetap ditandai eksperimental sampai terbukti untuk prakiraan sehari dan dua hari sebelumnya, dan bertahan saat datanya bertambah.`
 		};
 	});
 
@@ -252,6 +252,7 @@
 					<p class="fine">
 						* Dipilih per baris setelah melihat hasilnya, jadi pembanding ini sengaja yang paling berat.{#if bestLabel}{' '}Untuk suhu: {bestLabel}. Untuk hujan bisa model lain.{/if}
 					</p>
+					<p class="fine">{VALIDATION.daily}</p>
 				{/if}
 			</Panel>
 
@@ -294,7 +295,7 @@
 								dengan kurang dari {MIN_CHECK_DAYS} hari tidak ikut dibandingkan.
 							</p>
 						{/if}
-						<p class="fine">Selama belum lolos, setiap label keyakinan di Clout ditandai <span class="exp">({TERMS.experimental})</span>.</p>
+						<p class="fine">Yang diuji hanya label untuk hari penuh, sehari sebelumnya; label untuk sisa hari ini belum pernah diuji. Selama belum lolos, setiap label keyakinan di Clout ditandai <span class="exp">({TERMS.experimental})</span>.</p>
 					{/if}
 				</Panel>
 			</div>
@@ -335,7 +336,7 @@
 					{#if h}
 						{#if judged > 0}
 							<p class="sub tnum">
-								{judged} hari dinilai: {counts.hit} hujan terprakirakan, {counts.correct_negative} kering terprakirakan, {counts.miss} hujan terlewat, {counts.false_alarm} alarm palsu.
+								Hujan = stasiun mencatat hujan atau gerimis. {judged} hari dinilai: {counts.hit} hujan terprakirakan, {counts.correct_negative} kering terprakirakan, {counts.miss} hujan terlewat, {counts.false_alarm} alarm palsu.
 							</p>
 							<ol class="strip" style:--n={days.length} aria-label="Hasil per hari, urut dari yang terlama">
 								{#each days as x (x.d.date)}

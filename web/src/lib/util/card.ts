@@ -5,19 +5,21 @@
  * Tidak ada nilai yang dikarang: yang kosong di payload tetap kosong di sini, dan dua sumber hanya
  * disebut berbeda bila keduanya berbicara tentang rentang waktu yang sama.
  */
-import type { Alert, Bit, ForecastData, ForecastDay, N } from '../api/types';
+import type { Alert, Bit, ForecastData, ForecastDay, N, SourceHealth } from '../api/types';
+import { num, pct } from './format';
 import { pointInRings } from './geo';
 import { BLOCK_S } from './series';
 import { fmtClock, fmtDate, startOfLocalDay } from './time';
 
 const HOUR_S = 3600;
+const DAY_S = 24 * HOUR_S;
 
 /** Satu blok 3 jam prakiraan beserta ringkasan jam-jam data di dalamnya. */
 export interface BlockView {
 	/** awal blok, epoch detik */
 	from: number;
 	to: number;
-	/** peluang hujan ≥ 0,5 mm di blok ini */
+	/** peluang hujan tercatat di stasiun pada blok ini; pada `weights.basis` 'equal': porsi model yang memprakirakan hujan */
 	prob: N;
 	/** takaran hujan model, mm */
 	precip: N;
@@ -121,6 +123,34 @@ export function peakBlock(blocks: readonly BlockView[], from: number, to: number
 		else if (b.from === best.until && samePct(b.prob, best.prob)) best.until = b.to;
 	}
 	return best;
+}
+
+/** Peluang harian di bawah ini (persen) disebut "kemungkinan besar tidak hujan" oleh kalimat server. */
+export const DRY_DAY_PCT = 20;
+
+export interface PeakNote {
+	text: string;
+	/** blok yang disebut "paling mungkin hujan"; null bila tidak ada blok yang menonjol */
+	peak: PeakBlock | null;
+}
+
+/**
+ * Keterangan jam pada baris hujan harian. "Paling mungkin hujan" memakai syarat kalimat server (blok
+ * ≥ 40% dan harinya tidak disebut "kemungkinan besar tidak hujan") dan hanya bila ada blok lain sebagai
+ * pembanding. `cut` = sebagian rentang baris sudah lewat, jadi angkanya hanya tentang jam yang tersisa.
+ */
+export function rainPeakNote(blocks: readonly BlockView[], day: Pick<ForecastDay, 'from' | 'to' | 'rain_prob'>, cut: boolean, offsetS: number): PeakNote {
+	const top = peakBlock(blocks, day.from, day.to);
+	if (!top) return { text: '', peak: null };
+	const n = blocks.filter((b) => b.from >= day.from && b.to <= day.to && b.prob !== null).length;
+	// satu blok tidak punya pembanding; tanpa jam yang lewat, angkanya sudah tercetak di kolom peluang
+	if (n === 1) return { text: cut ? `mulai sekarang ${pct(top.prob)}` : '', peak: null };
+	const dry = day.rain_prob === null || Math.round(day.rain_prob * 100) < DRY_DAY_PCT;
+	if (top.prob >= PEAK_MIN_PROB && !dry) {
+		const tied = top.until > top.to ? ` (sama tinggi s.d. ${clockInDay(top.until, day.to, offsetS)})` : '';
+		return { text: `${cut ? 'mulai sekarang ' : ''}paling mungkin hujan ${clockRange(top.from, top.to, offsetS)}${tied}`, peak: top };
+	}
+	return { text: cut ? `mulai sekarang paling tinggi ${pct(top.prob)} per blok` : `tiap blok paling tinggi ${pct(top.prob)}`, peak: null };
 }
 
 /** "18.00–21.00"; akhir tepat tengah malam ditulis 24.00, sama dengan label blok pada peta. */
@@ -232,17 +262,29 @@ export const DIFFER_LOW = 0.3;
 /**
  * Gabungan dan BMKG berbeda untuk rentang yang sama?
  *
- * Bila BMKG mencakup satu hari penuh, pembandingnya peluang harian. Bila hanya sebagian hari
- * (hari ini sesudah beberapa blok lewat), pembandingnya dibatasi pada blok yang sama: peluang
- * "hujan di salah satu blok" paling kecil sebesar peluang blok tertinggi dan paling besar sebesar
- * jumlah peluang blok. Hasil `false` berarti tidak ada dasar untuk menyebut keduanya berbeda.
+ * Bila entri BMKG mencakup seluruh rentang baris hariannya (sehari penuh atau sisa hari ini),
+ * pembandingnya peluang harian. Bila sebagian rentang itu sudah lewat, atau peluang hariannya tidak
+ * tersedia (kurang dari 2 model lengkap), pembandingnya dibatasi pada blok yang sama: peluang "hujan di salah satu blok" paling kecil sebesar peluang blok tertinggi dan
+ * paling besar sebesar jumlah peluang blok. Hasil `false` berarti tidak ada dasar untuk menyebut
+ * keduanya berbeda.
  */
-export function bmkgDiffers(o: BmkgOutlook, dayProb: N, wholeDay: boolean): boolean {
-	if (wholeDay && o.complete && dayProb !== null) {
-		return o.state === 'dry' ? dayProb >= DIFFER_HIGH : dayProb <= DIFFER_LOW;
-	}
+export function bmkgDiffers(o: BmkgOutlook, dayProb: N, wholeSpan: boolean): boolean {
+	const day = comparableDayProb(o, dayProb, wholeSpan);
+	if (day !== null) return o.state === 'dry' ? day >= DIFFER_HIGH : day <= DIFFER_LOW;
 	if (o.state === 'dry') return o.blendMax !== null && o.blendMax >= DIFFER_HIGH;
 	return o.blendSum !== null && o.blendSum <= DIFFER_LOW;
+}
+
+/** Peluang harian bila sebanding dengan entri BMKG-nya; null = yang dibandingkan peluang per blok. */
+function comparableDayProb(o: BmkgOutlook, dayProb: N, wholeSpan: boolean): N {
+	return wholeSpan && o.complete ? dayProb : null;
+}
+
+/** Angka gabungan yang dibandingkan `bmkgDiffers`, siap tampil: "86% sehari", "75% untuk sisa hari ini", atau "paling tinggi 80% per blok 3 jam". */
+export function comparedChance(o: BmkgOutlook, day: Pick<ForecastDay, 'from' | 'to' | 'rain_prob'>, wholeSpan: boolean): string {
+	const p = comparableDayProb(o, day.rain_prob, wholeSpan);
+	if (p === null) return `paling tinggi ${pct(o.blendMax)} per blok 3 jam`;
+	return `${pct(p)} ${isPartialDay(day) ? 'untuk sisa hari ini' : 'sehari'}`;
 }
 
 /** Isi kalimat BMKG tanpa awalan: "hujan pukul 12.00–18.00 WIB (hujan ringan)" atau "tidak menyebut hujan (berawan)". */
@@ -262,28 +304,51 @@ export function dayAt(daily: readonly ForecastDay[], t: number): ForecastDay | n
 }
 
 /** Sebutan hari relatif terhadap hari ini: "hari ini", "besok", atau null untuk hari lain. */
-export function relativeDay(day: ForecastDay, nowS: number): 'hari ini' | 'besok' | null {
-	if (nowS >= day.from && nowS < day.to) return 'hari ini';
-	if (nowS >= day.from - 86400 && nowS < day.from) return 'besok';
+export function relativeDay(day: Pick<ForecastDay, 'to'>, nowS: number): 'hari ini' | 'besok' | null {
+	// awal harinya diukur dari akhir baris: `from` hari ini bisa lebih lambat dari 00.00
+	const start = day.to - DAY_S;
+	if (nowS >= start && nowS < day.to) return 'hari ini';
+	if (nowS >= start - DAY_S && nowS < start) return 'besok';
 	return null;
 }
 
+/** Baris yang hanya mencakup sisa hari: semua angkanya milik `from`..`to`, bukan 24 jam. */
+export function isPartialDay(day: Pick<ForecastDay, 'from' | 'to'>): boolean {
+	return day.to - day.from < DAY_S;
+}
+
+/** Rentang suhu sebagai bilangan bulat: "25–32 °C", dan "24 °C" bila keduanya tercetak sama. */
+export function tempRange(min: N, max: N): string {
+	const lo = num(min, 0);
+	const hi = num(max, 0);
+	return lo === hi ? (min === null ? lo : `${lo} °C`) : `${lo}–${hi} °C`;
+}
+
 const DAY_WORDS = ['Hari ini', 'Besok', 'Lusa'];
+const REST_OF_DAY = 'Sisa hari ini';
+/** Pembuka tentang hari ini yang peluangnya tidak tersedia; kalimat sesudahnya membahas besok. */
+const NO_CHANCE_TODAY = /^Peluang hujan untuk (?:sisa )?hari ini di .+? belum tersedia\.\s+/;
 
 /**
  * Kalimat kesimpulan server dengan kata hari yang berlaku sekarang. Server menulis "Besok" menurut
  * hari pembuatannya (`writtenAt`); setelah tengah malam, atau pada salinan lama, kata itu menunjuk
- * hari yang salah. Kalimat yang tidak diawali kata hari dikembalikan apa adanya.
+ * hari yang salah. "Sisa hari ini" pada salinan lama selalu tentang hari yang sudah lewat, jadi
+ * diganti tanggalnya. Kalimat yang tidak diawali kata hari dikembalikan apa adanya.
  */
 export function currentHeadline(text: string, periodFrom: number, writtenAt: number, nowS: number, offsetS: number): string {
-	const lead = DAY_WORDS.find((w) => text.startsWith(`${w} `));
 	const today = startOfLocalDay(nowS, offsetS);
-	if (!lead || startOfLocalDay(writtenAt, offsetS) === today) return text;
+	if (startOfLocalDay(writtenAt, offsetS) === today) return text;
+	text = text.replace(NO_CHANCE_TODAY, '');
+	const lead = [REST_OF_DAY, ...DAY_WORDS].find((w) => text.startsWith(`${w} `));
+	if (!lead) return text;
 	const days = Math.round((startOfLocalDay(periodFrom, offsetS) - today) / 86400);
 	return (DAY_WORDS[days] ?? fmtDate(periodFrom, offsetS, false)) + text.slice(lead.length);
 }
 
-/** Kategori hujan harian menurut batas BMKG untuk takaran sehari (mm); null di bawah 0,5 mm atau tanpa data. */
+/**
+ * Kategori hujan harian menurut batas BMKG untuk takaran sehari (mm); null di bawah 0,5 mm atau tanpa data.
+ * Batasnya untuk 24 jam, jadi jangan dipakai pada baris yang hanya sisa hari (`isPartialDay`).
+ */
 export function dailyRainCategory(mm: N): string | null {
 	if (mm === null || mm < 0.5) return null;
 	if (mm < 20) return 'hujan ringan';
@@ -336,6 +401,36 @@ export function alertsAt(alerts: readonly Alert[], lat: number, lon: number, now
 		else out.elsewhere++;
 	}
 	return out;
+}
+
+export interface AlertFeed {
+	/** umpan peringatan terbaca lengkap dan payload-nya masih segar; hanya saat itu daftar kosong berarti tidak ada peringatan */
+	checked: boolean;
+	/** kapan umpannya terakhir terbaca lengkap; null = belum pernah atau tidak diketahui */
+	since: number | null;
+}
+
+/**
+ * Apakah daftar peringatan boleh dipercaya. Entri `bmkg_alerts` yang tidak ada dihitung belum dicek,
+ * begitu juga payload yang tertinggal (`payloadFresh` false), sesehat apa pun umpannya saat itu.
+ */
+export function alertFeed(sources: ReadonlyArray<Pick<SourceHealth, 'id' | 'state' | 'last_success_at'>>, payloadFresh: boolean): AlertFeed {
+	const s = sources.find((x) => x.id === 'bmkg_alerts');
+	return { checked: payloadFresh && s?.state === 'ok', since: s?.last_success_at ?? null };
+}
+
+export interface AlertLines {
+	/** 'unloaded' = daftar tidak pernah termuat; 'unchecked' = umpannya belum bisa dicek */
+	feed: 'unloaded' | 'unchecked' | null;
+	/** 'unmapped' = ada peringatan tanpa peta wilayah; 'elsewhere' = semua peringatan berada di wilayah lain */
+	area: 'unmapped' | 'elsewhere' | null;
+}
+
+/** Baris apa yang ditulis di bawah peringatan yang mencakup lokasi. "Tidak ada peringatan di sini" ('elsewhere') hanya bila umpannya tercek. */
+export function alertLines(i: { loaded: boolean; failed: boolean; feed: AlertFeed; here: AlertsAt }): AlertLines {
+	if (!i.loaded) return { feed: i.failed ? 'unloaded' : null, area: null };
+	const area = i.here.unmapped.length > 0 ? 'unmapped' : i.feed.checked && i.here.covering.length === 0 && i.here.elsewhere > 0 ? 'elsewhere' : null;
+	return { feed: i.feed.checked ? null : 'unchecked', area };
 }
 
 const CAP_SEVERITY: Record<string, string> = { extreme: 'ekstrem', severe: 'berat', moderate: 'sedang', minor: 'ringan' };

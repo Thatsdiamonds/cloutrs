@@ -6,11 +6,11 @@
 <script lang="ts">
 	import { tick } from 'svelte';
 	import type { Lead, N, ScoreRow } from '../api/types';
-	import { COVERAGE, TERMS } from '../copy';
+	import { COVERAGE, TERMS, VALIDATION } from '../copy';
 	import { app } from '../state/app.svelte';
 	import { panelStatus, type PanelStatus } from '../state/panel';
 	import { num, pct, signed } from '../util/format';
-	import { baseRateRegime, blendStanding, cellMark, columnMarks, groupRows, leadForReading, type Better, type CellMark } from '../util/scores';
+	import { baseRateRegime, blendStanding, cellMark, columnMarks, groupRows, leadForReading, roundTo, type Better, type CellMark } from '../util/scores';
 	import { seriesRank } from '../util/series';
 	import { fmtIsoDate } from '../util/time';
 	import Panel from './Panel.svelte';
@@ -71,7 +71,7 @@
 		const out: Record<string, unknown> = { ...r };
 		for (const c of cols) {
 			const v = r[c.key];
-			if (typeof v === 'number') out[c.key] = Number(v.toFixed(c.digits));
+			if (typeof v === 'number') out[c.key] = roundTo(v, c.digits);
 		}
 		return out as unknown as ScoreRow;
 	}
@@ -88,6 +88,8 @@
 		const m = marks.get(c.key);
 		return c.better && m ? cellMark(r, c.key, c.better, m, !!c.bar) : null;
 	}
+	/** Model yang keluar dari gabungan karena prakiraannya macet: skornya tetap ada, bobotnya nol. */
+	const outOfBlend = (r: ScoreRow): boolean => r.role === 'model' && !r.in_blend;
 	const names = (list: Col[]): string => list.map((c) => c.label.replace(' (°C)', '')).join(', ');
 
 	const lenderId = $derived(loc?.weights_from ?? null);
@@ -116,14 +118,14 @@
 		<th scope="row">
 			<span class="who">
 				{#if r.role === 'baseline'}<i class="none" aria-hidden="true"></i>{:else}<SeriesSwatch id={r.id} role={r.role} />{/if}
-				<span>{r.role === 'blend' ? TERMS.blend : r.label}</span>
+				<span>{r.role === 'blend' ? TERMS.blend : r.label}{#if outOfBlend(r)}<small>tidak ikut gabungan</small>{/if}</span>
 			</span>
 		</th>
 		{#each cols as col (col.key)}
 			{const v = $derived(r[col.key] as N)}
 			{const mark = $derived(markOf(r, col))}
 			<td class={mark ?? ''}>
-				{#if mark === 'best' || mark === 'matched'}<span class="tick" aria-hidden="true">✓</span>{/if}{col.fmt(v)}{#if mark}<span class="sr-only"> ({MARK_TEXT[mark]})</span>{/if}
+				{#if mark === 'best' || mark === 'matched'}<span class="tick" aria-hidden="true">✓</span>{/if}{col.weight && outOfBlend(r) ? '–' : col.fmt(v)}{#if mark}<span class="sr-only"> ({MARK_TEXT[mark]})</span>{/if}
 				{#if col.bar}<span class="bar" style:--p={v === null ? 0 : v / barMax} aria-hidden="true"></span>{/if}
 			</td>
 		{/each}
@@ -229,12 +231,13 @@
 					<p>
 						* Brier model tunggal dihitung dari tebakan hujan/tidak, sedangkan Brier {TERMS.blend} dari peluang. Perbandingan ini menguntungkan {TERMS.blend}.
 					</p>
+					<p>{VALIDATION.climatology}</p>
 					<dl>
 						<div><dt>CSI</dt><dd>ketepatan tebakan hujan, 0–1, makin tinggi makin baik</dd></div>
 						<div><dt>POD</dt><dd>hari hujan yang tertebak</dd></div>
 						<div><dt>FAR</dt><dd>alarm palsu: diprakirakan hujan, ternyata kering</dd></div>
 						<div><dt>Brier</dt><dd>selisih peluang dari kejadian, makin rendah makin baik</dd></div>
-						<div><dt>Klimatologi</dt><dd>menebak dari kebiasaan hujan setempat saja</dd></div>
+						<div><dt>Klimatologi</dt><dd>menebak dari kebiasaan saja: seberapa sering hujan di stasiun itu, untuk 3 jam menurut jamnya</dd></div>
 					</dl>
 				{:else}
 					<dl>
@@ -251,11 +254,11 @@
 			{#if group === 'hujan' && s.rain_base_rate !== null}
 				<p class="foot tnum">
 					{#if regime === 'wet'}
-						Hujan terjadi pada {pct(s.rain_base_rate)} hari, jadi menebak “selalu hujan” pun mendapat CSI dan POD tinggi. Pada periode seperti ini, bandingkan kolom Brier.
+						Stasiun mencatat hujan pada {pct(s.rain_base_rate)} hari, jadi menebak “selalu hujan” pun mendapat CSI dan POD tinggi. Pada periode seperti ini, bandingkan kolom Brier.
 					{:else if regime === 'dry'}
-						Hujan hanya terjadi pada {pct(s.rain_base_rate)} hari, jadi CSI dan POD ditentukan oleh segelintir hari. Pada periode seperti ini, bandingkan kolom Brier.
+						Stasiun mencatat hujan hanya pada {pct(s.rain_base_rate)} hari, jadi CSI dan POD ditentukan oleh segelintir hari. Pada periode seperti ini, bandingkan kolom Brier.
 					{:else}
-						Hujan terjadi pada {pct(s.rain_base_rate)} hari dalam periode ini.
+						Stasiun mencatat hujan pada {pct(s.rain_base_rate)} hari dalam periode ini.
 					{/if}
 				</p>
 			{/if}
@@ -359,6 +362,12 @@
 		display: flex;
 		align-items: center;
 		gap: 7px;
+	}
+	.who small {
+		display: block;
+		font-size: 11.5px;
+		font-weight: 500;
+		color: var(--ink-2);
 	}
 	.who .none {
 		flex: none;

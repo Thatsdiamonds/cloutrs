@@ -5,10 +5,16 @@ const H = 3600;
 // Rabu 23 Des 2026 12.30 WIB
 const NOW = Date.UTC(2026, 11, 23, 5, 30, 0) / 1000;
 
+interface Env {
+	next_update_at: number;
+	health: { state: string; sources: Array<{ id: string; state: string; last_success_at: number | null }> };
+}
 type AppModule = typeof import('../src/lib/state/app.svelte');
 let app: AppModule['app'];
 let asked: string[];
 let locationsDown: boolean;
+/** mengubah envelope peringatan sebelum sampai ke aplikasi */
+let editAlerts: ((env: Env) => void) | null;
 
 /** Membuka aplikasi pada sebuah URL seperti memuat halaman prakiraan, lalu menunggu payload awal. */
 async function open(search: string, prefs: Record<string, unknown> | null = null): Promise<void> {
@@ -29,11 +35,16 @@ beforeEach(() => {
 	vi.useFakeTimers({ toFake: ['Date'], now: NOW * 1000 });
 	asked = [];
 	locationsDown = false;
+	editAlerts = null;
 	const backend = createMockFetch({ base: '/v1', now: () => NOW, state: () => ({ faults: new Set(), only: null }), latencyMs: [0, 0] });
 	vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
 		asked.push(url);
 		if (locationsDown && url.includes('/locations')) return new Response('{}', { status: 404 });
-		return backend(url, init);
+		const res = await backend(url, init);
+		if (!editAlerts || !url.includes('/alerts')) return res;
+		const env = (await res.json()) as Env;
+		editAlerts(env);
+		return new Response(JSON.stringify(env), { status: 200, headers: { 'content-type': 'application/json' } });
 	});
 	vi.stubGlobal('window', new EventTarget());
 	vi.stubGlobal('document', Object.assign(new EventTarget(), { visibilityState: 'visible' }));
@@ -93,6 +104,44 @@ describe('satu waktu terpilih', () => {
 		app.stepTime(1);
 		expect(app.cursorT).toBe(app.map.data!.times[app.mapWindow.lo]);
 		expect(app.mapMissesSelection).toBe(false);
+	});
+});
+
+describe('umpan peringatan dini', () => {
+	const feedWith = async (edit: (env: Env) => void): Promise<boolean> => {
+		editAlerts = edit;
+		await open('');
+		await vi.waitFor(() => expect(app.alerts.data).toBeTruthy());
+		return app.alertFeed.checked;
+	};
+	const source = (env: Env) => env.health.sources.find((s) => s.id === 'bmkg_alerts')!;
+
+	it.each(['ok', 'degraded', 'stale'])('health "%s" milik model cuaca tidak membuat umpan yang sehat disebut belum dicek', async (state) => {
+		expect(
+			await feedWith((env) => {
+				env.health.state = state;
+				source(env).state = 'ok';
+			})
+		).toBe(true);
+	});
+
+	it('umpan yang bermasalah, payload kosong, atau payload tertinggal tetap belum dicek', async () => {
+		expect(await feedWith((env) => void (source(env).state = 'stale'))).toBe(false);
+		app.stop();
+		expect(await feedWith((env) => void (env.health.state = 'empty'))).toBe(false);
+		app.stop();
+		expect(await feedWith((env) => void (env.next_update_at = NOW - 1801))).toBe(false);
+	});
+
+	it('luring atau pengambilan ulang yang gagal menjadikannya belum dicek', async () => {
+		expect(await feedWith(() => {})).toBe(true);
+		app.browserOnline = false;
+		expect(app.alertFeed.checked).toBe(false);
+		app.browserOnline = true;
+		vi.stubGlobal('fetch', async () => new Response('{}', { status: 404 }));
+		await app.alerts.res.refresh();
+		expect(app.alerts.view.failure).not.toBeNull();
+		expect(app.alertFeed.checked).toBe(false);
 	});
 });
 

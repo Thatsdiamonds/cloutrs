@@ -6,7 +6,7 @@
 -->
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
-	import { MAP_TIME } from '../copy';
+	import { cap, MAP_TIME, rainProb } from '../copy';
 	import { registerShortcuts } from '../keys';
 	import { VARIABLE_META } from '../map/points';
 	import { reducedMotion } from '../motion';
@@ -79,7 +79,7 @@
 	);
 	const wind = $derived(at ? `${num(at.ws, 0)} km/jam${at.ws !== null && at.wd !== null ? ` dari ${compass(at.wd)}` : ''}` : '');
 	const spoken = $derived(
-		missed ? `${text}, ${relative}. ${MAP_TIME.showingNow}` : at ? `${text}, ${relative}, ${place}: ${app.variable === 'hujan' ? `peluang hujan ${pct(at.rain)}` : app.variable === 'suhu' ? `suhu ${num(at.t, 0)} °C` : `angin ${wind}`}` : text
+		missed ? `${text}, ${relative}. ${MAP_TIME.showingNow}` : at ? `${text}, ${relative}, ${place}: ${app.variable === 'hujan' ? `${rainProb(app.rainBasis).name} ${pct(at.rain)}` : app.variable === 'suhu' ? `suhu ${num(at.t, 0)} °C` : `angin ${wind}`}` : text
 	);
 
 	/* ---------- pemutaran ---------- */
@@ -190,7 +190,7 @@
 		<p class="info">{MAP_TIME.showingNow} ({blockLabel(times[sel], app.offsetS)}). Data peta mulai {fmtDayClock(times[0], app.offsetS)}.</p>
 	{:else if at}
 		<div class="info">
-			<span class="key">{meta.legend} di <strong>{place}</strong></span>
+			<span class="key">{app.variable === 'hujan' ? `${cap(rainProb(app.rainBasis).name)} per blok 3 jam` : meta.legend} di <strong>{place}</strong></span>
 			<span class="vals tnum">
 				<span class={['rain', { active: app.variable === 'hujan' }]}>Hujan {pct(at.rain)} <small>({blockLabel(times[sel], app.offsetS)})</small></span>
 				<span class="mm">{num(at.precip, 1)} mm/jam</span>

@@ -79,6 +79,12 @@ export function fmtWhen(epochS: number, nowS: number, offsetS: number): string {
 	return startOfLocalDay(epochS, offsetS) === startOfLocalDay(nowS, offsetS) ? clock : `${fmtDayMonth(epochS, offsetS)} ${clock}`;
 }
 
+/** Jam untuk "sejak ...": "19.30" bila masih hari yang sama dengan `nowS`, selain itu "22 Des 19.30". */
+export function fmtSince(epochS: number, nowS: number, offsetS: number): string {
+	const clock = fmtClock(epochS, offsetS);
+	return startOfLocalDay(epochS, offsetS) === startOfLocalDay(nowS, offsetS) ? clock : `${fmtDayMonth(epochS, offsetS)} ${clock}`;
+}
+
 /** '2026-12-22' -> 'Sel, 22 Des' (tanggal lokal, tanpa konversi zona) */
 export function fmtIsoDate(date: string, long = false): string {
 	const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);

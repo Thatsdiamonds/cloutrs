@@ -1,27 +1,21 @@
 <!--
   Peringatan dini BMKG yang mencakup lokasi terpilih atau tempat yang diklik, sebagai pernyataan BMKG
-  dan terpisah dari kalimat gabungan. "Tidak ada peringatan di sini" hanya dikatakan bila daftarnya
-  segar dan semua peringatan aktif punya poligon.
+  dan terpisah dari kalimat gabungan. "Tidak ada peringatan di sini" hanya dikatakan bila umpannya
+  tercek, daftarnya segar, dan semua peringatan aktif punya poligon (lihat `alertLines` di util/card.ts).
 -->
 <script lang="ts">
 	import type { Alert } from '../api/types';
-	import { TERMS } from '../copy';
+	import { alertsUnchecked, TERMS } from '../copy';
 	import { app } from '../state/app.svelte';
-	import { panelStatus } from '../state/panel';
-	import { alertsAt, capLabels, type AlertsAt } from '../util/card';
-	import { fmtDayClock, fmtWhen, zoneLabel } from '../util/time';
+	import { alertLines, alertsAt, capLabels, type AlertsAt } from '../util/card';
+	import { fmtDayClock, fmtSince, fmtWhen, zoneLabel } from '../util/time';
 
 	const NOTHING: AlertsAt = { covering: [], unmapped: [], elsewhere: 0 };
 
 	const list = $derived(app.alerts.data?.alerts ?? []);
-	/**
-	 * Umpan peringatannya sendiri harus sehat: payload yang baru dibuat dari umpan yang gagal dibaca
-	 * juga kosong, dan kosong seperti itu tidak berarti aman.
-	 */
-	const feedOk = $derived((app.alerts.env?.health.sources ?? []).every((s) => s.id !== 'bmkg_alerts' || s.state === 'ok'));
-	const fresh = $derived(app.online && feedOk && ['ready', 'degraded'].includes(panelStatus(app.alerts.view, app.now).state));
-	const missing = $derived(app.alerts.view.failure !== null && app.alerts.view.snap === null);
 	const here = $derived(app.location ? alertsAt(list, app.location.lat, app.location.lon, app.now) : NOTHING);
+	const feed = $derived(app.alertFeed);
+	const lines = $derived(alertLines({ loaded: app.alerts.view.snap !== null, failed: app.alerts.view.failure !== null, feed, here }));
 	const clicked = $derived.by(() => {
 		const tap = app.tapInfo;
 		return tap && !tap.onPoint ? alertsAt(list, tap.lat, tap.lon, app.now).covering.filter((a) => !here.covering.includes(a)) : [];
@@ -57,20 +51,21 @@
 
 {#each here.covering as a (a.id)}{@render item(a, false)}{/each}
 {#each clicked as a (a.id)}{@render item(a, true)}{/each}
-{#if missing}
-	<p class="line">Peringatan dini BMKG tidak bisa dimuat.</p>
-{:else if here.unmapped.length > 0}
+{#if lines.feed === 'unloaded'}
+	<p class="line">Peringatan dini BMKG tidak bisa dimuat, jadi ada tidaknya peringatan di lokasi ini belum diketahui.</p>
+{:else if lines.feed === 'unchecked'}
+	<p class="line">{alertsUnchecked(feed.since === null ? null : fmtSince(feed.since, app.now, app.offsetS))}, jadi ada tidaknya peringatan {here.covering.length > 0 ? 'lain ' : ''}di lokasi ini belum diketahui.</p>
+{/if}
+{#if lines.area === 'unmapped'}
 	<p class="line">
 		{here.unmapped.length} peringatan dini BMKG aktif tanpa peta wilayah, jadi belum tentu mencakup lokasi ini.
 		<button class="btn quiet" popovertarget="alerts-pop">Periksa daftarnya</button>
 	</p>
-{:else if here.covering.length === 0 && here.elsewhere > 0 && fresh}
+{:else if lines.area === 'elsewhere'}
 	<p class="line">
 		Tidak ada peringatan dini BMKG yang mencakup lokasi ini; {here.elsewhere} di wilayah lain.
 		<button class="btn quiet" popovertarget="alerts-pop">Lihat</button>
 	</p>
-{:else if here.covering.length === 0 && !fresh && app.alerts.view.snap !== null}
-	<p class="line">Daftar peringatan dini BMKG belum diperbarui, jadi ada tidaknya peringatan di lokasi ini belum bisa dipastikan.</p>
 {/if}
 
 <style>

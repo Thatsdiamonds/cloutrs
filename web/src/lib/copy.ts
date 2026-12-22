@@ -9,8 +9,10 @@
  *   sumber data             aliran data yang diambil (BMKG, model, stasiun)
  *   model cuaca             model prakiraan numerik (ICON, GFS, …)
  *   eksperimental           tanda untuk apa pun yang belum tervalidasi
+ *   peluang hujan           peluang hujan TERCATAT di stasiun (hujan atau gerimis, berapa pun lebatnya); tidak punya ambang mm
+ *   porsi model             pengganti peluang di tempat tanpa kalibrasi (`weights.basis` 'equal'); ambang mm-nya milik model
  */
-import type { Coverage, RainSkillLabel } from './api/types';
+import type { Coverage, RainSkillLabel, WeightBasis } from './api/types';
 import type { ShortcutGroup } from './keys';
 
 export const TERMS = {
@@ -78,6 +80,60 @@ export const SKILL: Record<RainSkillLabel, string> = {
 
 /** Keterangan bila rekam jejak tidak ada (jangkauan bukan 'observed'). */
 export const NO_SKILL = 'Rekam jejak tidak tersedia';
+
+export interface RainProbCopy {
+	/** nama angkanya di tengah kalimat */
+	name: string;
+	/** kepala kolom peluang harian */
+	head: string;
+	/** keterangan angka per blok 3 jam */
+	block: string;
+	/** apa yang dihitung, untuk `title` */
+	explain: string;
+}
+const CHANCE: RainProbCopy = {
+	name: 'peluang hujan',
+	head: 'Peluang hujan',
+	block: 'Peluang hujan tercatat per blok 3 jam',
+	explain: 'Peluang stasiun mencatat hujan atau gerimis, berapa pun lebatnya. Stasiun tidak melaporkan takaran, jadi angka ini tidak punya batas mm.'
+};
+const SHARE: RainProbCopy = {
+	name: 'porsi model hujan',
+	head: 'Porsi model',
+	block: 'Porsi model yang memprakirakan hujan per blok 3 jam',
+	explain: 'Berapa bagian dari model cuaca yang memprakirakan hujan (≥ 1 mm sehari, atau ≥ 0,5 mm per blok 3 jam). Angkanya dibatasi 2–98% dan belum dicocokkan dengan pengamatan, jadi bukan peluang yang teruji.'
+};
+
+/** Sebutan untuk `rain_prob`. Artinya mengikuti `weights.basis`, bukan lokasinya. */
+export function rainProb(basis: WeightBasis): RainProbCopy {
+	return basis === 'equal' ? SHARE : CHANCE;
+}
+
+/**
+ * Arti angka harian di bawah kalimat kesimpulan. `span` = rentang yang dicakup angkanya, mis. "hari ini, 18.00–24.00";
+ * `station` = stasiun tempat angkanya disetel.
+ */
+export function rainProbMeaning(basis: WeightBasis, percent: string, span: string, station: string | null): string {
+	if (basis === 'equal') return `${percent} = porsi model yang memprakirakan hujan (≥ 1 mm) ${span}; belum dicocokkan dengan pengamatan.`;
+	if (basis === 'borrowed') return `${percent} = peluang hujan tercatat kapan saja ${span}, bukan per jam; disetel pada catatan stasiun ${station ?? 'terdekat'}.`;
+	return `${percent} = peluang hujan tercatat di stasiun${station ? ` ${station}` : ''} kapan saja ${span}, bukan per jam.`;
+}
+
+/**
+ * Hasil uji di luar sampel yang disebut di layar (laporan di `notebooks/`, ringkasan di README utama).
+ * Perbarui di sini bila ujinya diulang.
+ */
+export const VALIDATION = {
+	blocksHigh: 'Peluang blok 3 jam di atas 40% cenderung terlalu tinggi: dalam uji, hujan tercatat hanya pada sekitar sepertiganya.',
+	climatology:
+		'Uji Desember 2026 di empat stasiun: untuk hujan per 3 jam, Gabungan Clout belum terbukti lebih baik daripada Klimatologi di stasiun mana pun; untuk hujan harian baru terbukti di Semarang.',
+	daily: 'Uji Desember 2026 di empat stasiun: untuk hujan harian, Gabungan Clout belum terbukti lebih baik daripada model tunggal terbaik maupun rata-rata sederhana semua model, dan terhadap Klimatologi baru terbukti di Semarang.'
+} as const;
+
+/** Peringatan dini yang belum bisa dicek. `since` sudah berupa jam siap tampil. */
+export function alertsUnchecked(since: string | null): string {
+	return `Peringatan dini BMKG belum bisa dicek${since ? ` sejak ${since}` : ''}`;
+}
 
 /** Catatan yang menyertai setiap label keyakinan selama `confidence_status` masih 'experimental'. */
 export const EXPERIMENTAL_NOTE = 'Label keyakinan masih eksperimental: belum lolos validasi terhadap kejadian sebenarnya.';

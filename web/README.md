@@ -33,8 +33,9 @@ CLOUT_REAL_API=http://127.0.0.1:8787/v1 npx vitest run tests/real-api.test.ts
 ## Mode simulasi dan galat buatan
 
 Tombol "Simulasi" pada pita mode simulasi membuka panel galat; bisa juga lewat URL: `?fault=a,b` dan opsional `&only=kind1,kind2`.
-Galat: `timeout http500 http404 ratelimit notready html truncated wrongkind schema nulls stale empty degraded offline slow flaky ai_off ai_fail ai_slow nomap notiles`.
-Contoh: `/?fault=http500&only=compare`, `/?fault=stale`, `/?fault=nomap`.
+Galat: `timeout http500 http404 ratelimit notready html truncated wrongkind schema nulls stale empty degraded alertsfail frozen offline slow flaky ai_off ai_fail ai_slow nomap notiles`.
+Contoh: `/?fault=http500&only=compare`, `/?fault=stale`, `/?fault=nomap`, `/?fault=alertsfail` (umpan peringatan dini gagal), `/?fault=frozen`
+(satu model macet dan keluar dari gabungan).
 
 ## Perilaku yang perlu diketahui
 
@@ -47,11 +48,21 @@ Contoh: `/?fault=http500&only=compare`, `/?fault=stale`, `/?fault=nomap`.
   `coverage_radius_km` dari payload, pilihan ditandai "Jauh dari lokasi". Klik di dalam poligon peringatan dini tetap
   memilih lokasi terdekat dan menambahkan tombol untuk membuka rincian peringatan di tempat itu.
 - **Angka di peta sama dengan angka di kartu.** Untuk hujan, penanda peta dan baris "Di peta" memakai peluang blok 3 jam
-  yang memuat jam pada pemutar waktu. Peluang harian selalu diberi keterangan "sehari penuh".
+  yang memuat jam pada pemutar waktu. Peluang harian selalu disebut bersama rentang jamnya.
+- **Peluang hujan berarti hujan tercatat di stasiun**, berapa pun lebatnya, jadi tidak pernah diberi ambang mm. Di lokasi
+  yang bobotnya rata (`weights.basis: 'equal'`) angkanya disebut "porsi model". Ambang mm hanya muncul pada takaran dan
+  suara model. Sebutannya ada di `rainProb` dan `rainProbMeaning` di `src/lib/copy.ts`.
+- **Hari ini berarti jam yang tersisa.** Bila `to - from` sebuah baris harian kurang dari 24 jam, barisnya bernama "Sisa hari
+  ini", rentang jamnya disebut, dan kategori hujan harian BMKG (yang berlaku untuk 24 jam) tidak dipakai.
+- **Peluang per blok 3 jam tidak pernah diberi frasa.** Yang tampil angkanya saja, disertai catatan bahwa di atas 40% hujan
+  tercatat hanya pada sekitar sepertiga kasus, dan bahwa peluang per 3 jam belum terbukti lebih baik daripada klimatologi.
+  Hasil uji yang dikutip di layar dikumpulkan di `VALIDATION` di `src/lib/copy.ts`; perbarui bila ujinya diulang.
+- **Daftar peringatan yang kosong belum berarti aman.** "Tidak ada peringatan dini" hanya ditulis bila `bmkg_alerts` di
+  `health.sources` berstatus `ok` dan payload-nya segar. Selain itu tertulis "belum bisa dicek sejak" beserta jamnya.
 - **"Sekarang" adalah jam yang sedang berjalan.** Cap jam di payload menandai akhir jamnya, jadi pukul 12.30 dibaca dari
   cap 13.00 (blok 12.00–15.00). Bila data yang tersimpan tidak lagi memuat jam ini, kartu dan pemutar waktu mengatakannya
-  dan tidak menyebut angka sebagai "sekarang". Kata "Hari ini" atau "Besok" pada kalimat kesimpulan disesuaikan dengan
-  jam perangkat.
+  dan tidak menyebut angka sebagai "sekarang". Kata "Hari ini", "Besok", atau "Sisa hari ini" pada kalimat
+  kesimpulan disesuaikan dengan jam perangkat.
 - **Tidak ada daftar lokasi atau sumber yang ditulis tetap di kode.** Jumlah lokasi, lokasi yang punya BMKG atau stasiun,
   dan semua radius dibaca dari payload.
 - **Data lama tetap tampil.** Tiap payload yang lolos validasi disimpan (IndexedDB, cadangan memori) dan ditampilkan dengan
@@ -129,6 +140,6 @@ src/lib/components/ TopBar, SourceStatus, MapView, PickNote, TimeSlider, Panel, 
                     TimeMarks, SeriesSwatch, Scoreboard
 src/routes/         / (prakiraan), /riwayat
 src/service-worker/ cangkang offline + cadangan cache untuk GET API
-tests/              uji lapisan data, logika peta, pintasan, pemutaran, sumbu, dan skor; real-api.test.ts untuk API asli
+tests/              uji lapisan data, kartu, istilah tampilan, logika peta, pintasan, pemutaran, sumbu, dan skor; real-api.test.ts untuk API asli
 ```
 
