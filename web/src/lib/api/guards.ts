@@ -11,7 +11,10 @@
 import type { Failure, InvalidReason } from './failure';
 import {
 	PER_LOCATION_KINDS,
-	DEFAULT_COVERAGE_RADIUS_KM, SCHEMA_VERSION,
+	DEFAULT_COVERAGE_RADIUS_KM,
+	DEFAULT_DERIVED_RADIUS_KM,
+	DEFAULT_OBSERVED_RADIUS_KM,
+	SCHEMA_VERSION,
 	type AiAnswer,
 	type AiContextData,
 	type Alert,
@@ -23,6 +26,7 @@ import {
 	type CompareData,
 	type CompareSeries,
 	type ConfidenceLabel,
+	type Coverage,
 	type DataByKind,
 	type EnvelopeOf,
 	type ForecastData,
@@ -38,15 +42,19 @@ import {
 	type MapData,
 	type MapPoint,
 	type N,
+	type NearestStation,
+	type ObsStation,
+	type ObservedNow,
 	type RainStripRow,
 	type ScoreBucket,
 	type ScoreRow,
 	type ScoresData,
+	type SkillByVar,
 	type SourceHealth
 } from './types';
 
 /** Kotak pembatas Jatim–Jateng, dipakai bila `bbox` dari server tidak valid. */
-export const FALLBACK_BBOX: Bbox = [108.5, -8.9, 114.7, -5.7];
+export const FALLBACK_BBOX: Bbox = [108.5, -8.9, 114.7, -5.8];
 
 const MAX_ISSUES = 40;
 
@@ -266,6 +274,97 @@ function chips(v: unknown): Chip[] {
 const CONF = ['tinggi', 'sedang', 'rendah'] as const;
 const confLabel = (v: unknown): ConfidenceLabel | null => oneOf(v, CONF);
 
+const COVERAGE = ['observed', 'derived', 'none'] as const;
+
+/**
+ * Jangkauan observasi. Payload lama belum punya field ini: diturunkan dari `verified` tanpa catatan.
+ * Nilai yang ada tetapi tidak dikenal ditolak dan dianggap 'none', supaya tidak ada klaim verifikasi
+ * yang tidak didukung payload.
+ */
+function coverage(ctx: Ctx, v: unknown, verified: boolean, path: string): Coverage {
+	if (v === undefined) return verified ? 'observed' : 'derived';
+	const c = oneOf(v, COVERAGE);
+	if (c === null) {
+		ctx.note(path, 'nilai tak dikenal, dianggap tanpa verifikasi');
+		return 'none';
+	}
+	return c;
+}
+
+/** Radius opsional: tidak ada → bawaan tanpa catatan; ada tetapi bukan angka positif → bawaan dengan catatan. */
+function radiusKm(ctx: Ctx, v: unknown, fallback: number, path: string): number {
+	if (v === undefined) return fallback;
+	if (isNum(v) && v > 0) return v;
+	ctx.note(path, 'bukan angka positif, memakai bawaan');
+	return fallback;
+}
+
+function stations(ctx: Ctx, v: unknown, path: string): ObsStation[] {
+	if (v === undefined) return [];
+	if (!Array.isArray(v)) {
+		ctx.note(path, 'bukan array');
+		return [];
+	}
+	const out: ObsStation[] = [];
+	const seen = new Set<string>();
+	v.forEach((s, i) => {
+		if (!isObj(s) || typeof s.icao !== 'string' || s.icao === '' || !isNum(s.lat) || !isNum(s.lon) || Math.abs(s.lat) > 90 || Math.abs(s.lon) > 180 || seen.has(s.icao)) {
+			ctx.note(`${path}[${i}]`, 'stasiun rusak atau ganda, dibuang');
+			return;
+		}
+		seen.add(s.icao);
+		out.push({ icao: s.icao, name: str(s.name, s.icao), lat: s.lat, lon: s.lon });
+	});
+	return out;
+}
+
+function nearestStation(ctx: Ctx, v: unknown, fallback: NearestStation | null, path: string): NearestStation | null {
+	if (v === undefined) return fallback;
+	if (v === null) return null;
+	if (!isObj(v) || typeof v.icao !== 'string' || v.icao === '' || !isNum(v.distance_km) || v.distance_km < 0) {
+		ctx.note(path, 'stasiun terdekat rusak, diabaikan');
+		return null;
+	}
+	return { icao: v.icao, name: str(v.name, v.icao), distance_km: v.distance_km };
+}
+
+const SKILL = ['baik', 'sedang', 'lemah'] as const;
+const RAIN_SKILL = ['baik', 'sedang', 'lemah', 'setara'] as const;
+
+/** Rekam jejak per variabel hanya sah untuk titik berjangkauan 'observed'; selain itu selalu null. */
+function skillByVar(ctx: Ctx, v: unknown, cov: Coverage, path: string): SkillByVar | null {
+	if (v === undefined || v === null) return null;
+	if (!isObj(v)) {
+		ctx.note(path, 'bukan objek, diabaikan');
+		return null;
+	}
+	if (cov !== 'observed') {
+		// server selalu mengirim objeknya; hanya label yang terisi yang bertentangan dengan jangkauannya
+		if ((v.t ?? null) !== null || (v.rain ?? null) !== null) ctx.note(path, 'ada label rekam jejak tanpa observasi di titik ini, diabaikan');
+		return null;
+	}
+	const label = <T extends string>(x: unknown, allowed: readonly T[], k: string): T | null => {
+		const l = oneOf(x, allowed);
+		if (l === null && x !== undefined && x !== null) ctx.note(`${path}.${k}`, 'label tak dikenal, diabaikan');
+		return l;
+	};
+	return { t: label(v.t, SKILL, 't'), rain: label(v.rain, RAIN_SKILL, 'rain') };
+}
+
+/** Laporan stasiun terakhir. Hanya diterima untuk lokasi berjangkauan 'observed'. */
+function observedNow(ctx: Ctx, v: unknown, cov: Coverage, path: string): ObservedNow | null {
+	if (v === undefined || v === null) return null;
+	if (!isObj(v) || !isNum(v.at) || v.at <= 0 || typeof v.station !== 'string' || v.station === '') {
+		ctx.note(path, 'laporan stasiun rusak, diabaikan');
+		return null;
+	}
+	if (cov !== 'observed') {
+		ctx.note(path, 'ada laporan stasiun untuk lokasi tanpa observasi, diabaikan');
+		return null;
+	}
+	return { at: v.at, station: v.station, t: num(v.t), rh: num(v.rh), ws: num(v.ws), wd: deg(v.wd), rain: bit(v.rain) };
+}
+
 // ---------------------------------------------------------------------------
 // Per kind
 
@@ -285,6 +384,8 @@ function location(ctx: Ctx, v: unknown, path: string): Location | null {
 					distance_km: isNum(st.distance_km) ? st.distance_km : 0
 				}
 			: null;
+	// Tanpa penanda eksplisit, lokasi TIDAK dianggap terverifikasi.
+	const verified = v.verified === true;
 	return {
 		id: v.id,
 		name: str(v.name, v.id),
@@ -293,9 +394,16 @@ function location(ctx: Ctx, v: unknown, path: string): Location | null {
 		lon: v.lon,
 		adm4: strOrNull(v.adm4),
 		station,
-		// Tanpa penanda eksplisit, lokasi TIDAK dianggap terverifikasi.
-		verified: v.verified === true,
-		weights_from: strOrNull(v.weights_from)
+		verified,
+		weights_from: strOrNull(v.weights_from),
+		coverage: coverage(ctx, v.coverage, verified, `${path}.coverage`),
+		// opsional: payload lama hanya mengenal stasiun milik lokasi itu sendiri
+		nearest_station: nearestStation(
+			ctx,
+			v.nearest_station,
+			station ? { icao: station.icao, name: station.name, distance_km: station.distance_km } : null,
+			`${path}.nearest_station`
+		)
 	};
 }
 
@@ -310,11 +418,21 @@ function locationsData(ctx: Ctx, d: Obj): LocationsData {
 		if (unique.length > 0) ctx.note('data.default_location_id', 'tidak ada di daftar lokasi');
 		def = unique[0]?.id ?? '';
 	}
+	// opsional: payload lama di cache belum punya radius jangkauan maupun daftar stasiun
+	const observedKm = radiusKm(ctx, d.observed_radius_km, DEFAULT_OBSERVED_RADIUS_KM, 'data.observed_radius_km');
+	let derivedKm = radiusKm(ctx, d.derived_radius_km, DEFAULT_DERIVED_RADIUS_KM, 'data.derived_radius_km');
+	if (derivedKm < observedKm) {
+		ctx.note('data.derived_radius_km', 'lebih kecil dari observed_radius_km, disamakan');
+		derivedKm = observedKm;
+	}
 	return {
 		default_location_id: def,
 		bbox: bbox(ctx, d.bbox, 'data.bbox', unique),
 		// opsional: payload lama di cache belum punya radius cakupan
 		coverage_radius_km: isNum(d.coverage_radius_km) && d.coverage_radius_km > 0 ? d.coverage_radius_km : DEFAULT_COVERAGE_RADIUS_KM,
+		observed_radius_km: observedKm,
+		derived_radius_km: derivedKm,
+		stations: stations(ctx, d.stations, 'data.stations'),
 		locations: unique
 	};
 }
@@ -329,16 +447,21 @@ function mapData(ctx: Ctx, d: Obj, generatedAt: number): MapData {
 			return;
 		}
 		const sk = isObj(p.skill) ? p.skill : {};
+		const verified = p.verified === true;
+		const cov = coverage(ctx, p.coverage, verified, `${path}.coverage`);
 		points.push({
 			location_id: p.location_id,
 			name: str(p.name, p.location_id),
 			lat: p.lat,
 			lon: p.lon,
-			verified: p.verified === true,
+			verified,
+			coverage: cov,
 			skill: {
 				t_mae: num(sk.t_mae),
 				rain_bss: num(sk.rain_bss),
-				label: oneOf(sk.label, ['baik', 'sedang', 'lemah'] as const)
+				label: oneOf(sk.label, SKILL),
+				// opsional: payload lama belum memisahkan rekam jejak per variabel
+				by_var: skillByVar(ctx, sk.by_var, cov, `${path}.skill.by_var`)
 			},
 			rain_prob: col(ctx, ax, p.rain_prob, `${path}.rain_prob`, unit01),
 			precip: col(ctx, ax, p.precip, `${path}.precip`, num),
@@ -392,7 +515,9 @@ function forecastData(ctx: Ctx, d: Obj, key: string): ForecastData {
 			adm4: null,
 			station: null,
 			verified: false,
-			weights_from: null
+			weights_from: null,
+			coverage: 'none',
+			nearest_station: null
 		} satisfies Location);
 
 	const s = isObj(d.summary) ? d.summary : (ctx.note('data.summary', 'tidak ada'), {} as Obj);
@@ -413,6 +538,7 @@ function forecastData(ctx: Ctx, d: Obj, key: string): ForecastData {
 
 	return {
 		location: loc,
+		observed_now: observedNow(ctx, d.observed_now, loc.coverage, 'data.observed_now'),
 		summary: {
 			text: str(s.text),
 			confidence: unit01(s.confidence),

@@ -64,6 +64,21 @@ export function fmtStamp(epochS: number, offsetS: number): string {
 	return `${p.d} ${MONTHS[p.mo]} ${p2(p.h)}.${p2(p.mi)} ${zoneLabel(offsetS)}`;
 }
 
+/** 24 Okt (tanpa nama hari, untuk label sumbu harian yang rapat) */
+export function fmtDayMonth(epochS: number, offsetS: number): string {
+	const p = localParts(epochS, offsetS);
+	return `${p.d} ${MONTHS[p.mo]}`;
+}
+
+/**
+ * Satu bentuk untuk "kapan data ini dibuat": "pukul 18.02 WIB" bila masih hari yang sama dengan
+ * `nowS`, selain itu "22 Des pukul 18.02 WIB". Pasangkan dengan `fmtAgo` bila umur perlu disebut.
+ */
+export function fmtWhen(epochS: number, nowS: number, offsetS: number): string {
+	const clock = `pukul ${fmtClock(epochS, offsetS)} ${zoneLabel(offsetS)}`;
+	return startOfLocalDay(epochS, offsetS) === startOfLocalDay(nowS, offsetS) ? clock : `${fmtDayMonth(epochS, offsetS)} ${clock}`;
+}
+
 /** '2026-12-22' -> 'Sel, 22 Des' (tanggal lokal, tanpa konversi zona) */
 export function fmtIsoDate(date: string, long = false): string {
 	const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);

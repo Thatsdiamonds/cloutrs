@@ -1,230 +1,309 @@
-<!-- Kartu kesimpulan: satu kalimat, lencana keyakinan, dan sumber yang ikut dihitung. -->
+<!--
+  Kartu kesimpulan. Urutannya mengikuti pertanyaan pembaca: ada peringatan resmi? akan hujan? kapan
+  dan seberapa banyak? seyakin apa? apakah BMKG sependapat? Asal-usul angka menyusul paling bawah.
+  Setiap peluang disebut bersama rentang waktunya, karena peluang sehari dan per blok 3 jam berbeda.
+-->
 <script lang="ts">
+	import { resolve } from '$app/paths';
+	import { COVERAGE, coverageLine, MAP_TIME, PICK, TERMS } from '../copy';
 	import { app } from '../state/app.svelte';
 	import { panelStatus } from '../state/panel';
-	import { num, pct } from '../util/format';
+	import { blockIndexNow, blockIndexOfStamp, blockViews, bmkgDiffers, bmkgOutlook, bmkgPhrase, clockRange, compassLong, currentHeadline, dayAt, relativeDay } from '../util/card';
+	import { kmh, num, pct, temp } from '../util/format';
 	import { fmtDayClock, fmtIsoDate, zoneLabel } from '../util/time';
+	import { blockLabel, nearestSample } from '../util/timepos';
+	import { mergeSearch } from '../util/urlstate';
+	import AlertNote from './AlertNote.svelte';
+	import BlockStrip from './BlockStrip.svelte';
 	import ConfidenceBadge from './ConfidenceBadge.svelte';
-	import PickNote from './PickNote.svelte';
+	import DayRows from './DayRows.svelte';
+	import NumberBasis from './NumberBasis.svelte';
 	import Panel from './Panel.svelte';
+	import StationNow from './StationNow.svelte';
 
 	const status = $derived(panelStatus(app.forecast.view, app.now, (e) => e.data.summary.text.trim() === '' && e.data.hourly.times.length === 0));
 	const f = $derived(app.forecast.data);
 	const loc = $derived(f?.location ?? null);
 	const experimental = $derived(f?.summary.confidence_status !== 'validated');
+	const zone = $derived(zoneLabel(app.offsetS));
 
-	// bobot yang relevan dengan variabel terpilih (angin belum punya bobot sendiri)
-	const weights = $derived(f ? (app.variable === 'suhu' ? f.weights.t : f.weights.rain) : {});
-	const sources = $derived(
-		(f?.summary.sources ?? []).map((id) => ({ id, label: app.sourceLabel(id), w: weights[id] ?? null })).sort((a, b) => (b.w ?? 0) - (a.w ?? 0))
+	const blocks = $derived(f ? blockViews(f, app.now) : []);
+	// hari yang prakiraannya belum utuh tidak punya peluang harian; blok jamnya tetap ada di pita
+	const days = $derived((f?.daily ?? []).filter((d) => d.to > app.now && d.rain_prob !== null).slice(0, 4));
+	/** hari yang dibicarakan kalimat kesimpulan */
+	const headDay = $derived(f ? dayAt(f.daily, f.summary.period_from) : null);
+	const headName = $derived(headDay ? (relativeDay(headDay, app.now) ?? fmtIsoDate(headDay.date)) : '');
+
+	/** kalimat server, dengan "Besok" atau "Hari ini" menurut jam perangkat sekarang */
+	const headline = $derived(f ? currentHeadline(f.summary.text, f.summary.period_from, app.forecast.env?.generated_at ?? app.now, app.now, app.offsetS) : '');
+
+	/* ---------- waktu terpilih, dibaca dari payload peta supaya angkanya persis yang tampil di peta ---------- */
+	const atMap = $derived.by(() => {
+		const m = app.map.data;
+		const pos = app.mapShown;
+		const p = m?.points.find((x) => x.location_id === loc?.id);
+		if (!m || !pos || !p) return null;
+		// angka yang dibacakan selalu milik satu jam data, juga selama pemutaran berada di antara dua jam
+		const i = nearestSample(pos, m.times.length);
+		return { t: m.times[i], prob: p.rain_prob[i] ?? null, temp: p.t[i] ?? null, ws: p.ws[i] ?? null, wd: p.wd[i] ?? null };
+	});
+	const selectedT = $derived(app.followingNow ? null : app.mapMissesSelection ? app.cursorT : (atMap?.t ?? app.cursorT));
+
+	/** Memilih jam dari kartu. Rentang peta ikut dilebarkan bila jam itu berada di luarnya. */
+	function select(t: number | null): void {
+		if (t !== null) {
+			const need = (t - app.now) / 3600 + 1;
+			const range = need <= 24 ? 24 : need <= 48 ? 48 : 72;
+			if (range > app.rangeH) {
+				app.rangeH = range;
+				app.savePrefs();
+			}
+		}
+		app.selectTime(t);
+	}
+
+	/* ---------- BMKG ---------- */
+	const outlooks = $derived(
+		(f?.daily ?? [])
+			.filter((d) => d.to > app.now)
+			.map((d) => {
+				const o = bmkgOutlook(blocks, d.from, d.to);
+				const whole = blocks.some((b) => b.from === d.from);
+				return { d, o, whole, differs: o !== null && bmkgDiffers(o, d.rain_prob, whole) };
+			})
 	);
-	const lender = $derived(loc?.weights_from ? app.locationName(loc.weights_from) : null);
+	const official = $derived(outlooks.find((x) => x.d === headDay) ?? outlooks[0] ?? null);
+	const clash = $derived(outlooks.find((x) => x.differs) ?? null);
+	const differs = $derived(new Set(outlooks.filter((x) => x.differs).map((x) => x.d.date)));
+	const dayWord = (d: NonNullable<typeof official>['d']): string => relativeDay(d, app.now) ?? fmtIsoDate(d.date);
+
+	/* ---------- suhu dan angin ---------- */
+	const lead = $derived.by(() => {
+		if (!f || app.variable === 'hujan' || f.hourly.times.length === 0) return null;
+		const i = app.nowIndexOn(f.hourly.times);
+		const h = f.hourly;
+		const what = app.variable;
+		if (!app.coversNow(h.times)) return `Prakiraan ${what} yang tersimpan berakhir ${fmtDayClock(h.times[h.times.length - 1], app.offsetS)} ${zone}; angka untuk jam ini tidak tersedia.`;
+		if (what === 'suhu') {
+			const range = headDay && headDay.t_min !== null ? `; ${headName} ${num(headDay.t_min, 0)}–${num(headDay.t_max, 0)} °C` : '';
+			return `Prakiraan suhu jam ini ${temp(h.t[i] ?? null)}${range}.`;
+		}
+		const wd = h.wd[i] ?? null;
+		return `Prakiraan angin jam ini ${kmh(h.ws[i] ?? null)}${wd !== null ? ` dari ${compassLong(wd)}` : ''}.`;
+	});
+
+	/* ---------- tempat yang diklik ---------- */
+	const tap = $derived(app.tapInfo && !app.tapInfo.onPoint ? app.tapInfo : null);
+	// di dekat batas cakupan satu desimal ditampilkan, supaya jarak dan tandanya tidak bertentangan
+	const tapKm = $derived(tap ? num(tap.km, tap.km < 10 || Math.abs(tap.km - app.coverageKm) < 1 ? 1 : 0) : '');
 </script>
 
-<Panel title="Kesimpulan" id="kesimpulan" {status} onretry={app.forecast.retry} skeleton="150px" emptyText="Belum ada prakiraan untuk lokasi ini.">
+{#snippet standing()}
+	<span class="standing">{TERMS.experimental}, bukan prakiraan resmi</span>
+{/snippet}
+
+<Panel
+	title="Kesimpulan {TERMS.blend}"
+	id="kesimpulan"
+	{status}
+	onretry={app.forecast.retry}
+	aside={standing}
+	skeleton="560px"
+	emptyText="Belum ada prakiraan untuk lokasi ini."
+>
 	{#if f && loc}
 		<div class="where">
 			<span class="loc">{loc.name}</span>
-			{#if !loc.verified}<span class="flag">Belum terverifikasi</span>{/if}
+			<span class="cov" data-tier={loc.coverage} title={COVERAGE[loc.coverage].explain}>
+				{coverageLine(loc.coverage, loc.nearest_station && { name: loc.nearest_station.name.split(',')[0] }, loc.nearest_station?.distance_km)}
+			</span>
 		</div>
-		{#if app.tapInfo}<div class="tapnote"><PickNote bare /></div>{/if}
+		{#if tap}
+			<p class={['tap', { outside: tap.outside }]}>
+				Lokasi terdekat, {tapKm} km dari {TERMS.clickedPlace} {#if tap.coverage}{' '}({COVERAGE[tap.coverage.tier].label.toLowerCase()} di sana){/if}.
+				{#if tap.outside}Angka di kartu ini berlaku untuk {loc.name.split(',')[0]}, bukan untuk {TERMS.clickedPlace}.{/if}
+			</p>
+		{:else if app.tapInfo}
+			<p class="sr-only">{PICK.onLocation}</p>
+		{/if}
 
+		<AlertNote />
+
+		{#if lead}
+			<p class="sentence">{lead}</p>
+			{#if app.variable === 'angin'}<p class="fine">Angin adalah rata-rata sederhana {TERMS.weatherModel}, belum dicocokkan dengan pengamatan.</p>{/if}
+		{/if}
 		{#if f.summary.text}
-			<p class="sentence">{f.summary.text}</p>
-		{:else}
+			<p class={lead ? 'second' : 'sentence'}>{headline}</p>
+		{:else if !lead}
 			<p class="sentence muted">Kalimat kesimpulan belum tersedia untuk periode ini.</p>
 		{/if}
-
-		<div class="meta">
-			<ConfidenceBadge label={f.summary.confidence_label} value={f.summary.confidence} {experimental} />
-			{#if f.summary.period_from > 0 && f.summary.period_to > f.summary.period_from}
-				<span class="period">
-					Berlaku {fmtDayClock(f.summary.period_from, app.offsetS)} sampai {fmtDayClock(f.summary.period_to, app.offsetS)}
-					{zoneLabel(app.offsetS)}
-				</span>
-			{/if}
-		</div>
-		{#if experimental && f.summary.confidence_label}
-			<p class="fine">Label keyakinan masih eksperimental: belum lolos validasi terhadap kejadian sebenarnya.</p>
-		{/if}
-
-		{#if f.summary.bmkg_text}
-			<p class="bmkg">{f.summary.bmkg_text}</p>
-		{/if}
-
-		<div class="sources">
-			<p class="src-head">
-				{sources.length > 0 ? `Dihitung dari ${sources.length} sumber${app.variable !== 'angin' ? `, bobot ${app.variable === 'suhu' ? 'suhu' : 'hujan'}` : ''}:` : 'Daftar sumber tidak tersedia.'}
+		{#if headDay && headDay.rain_prob !== null}
+			<p class="fine">
+				{pct(headDay.rain_prob)} = peluang hujan kapan saja {headName} (≥ 1 mm), sehari penuh; bukan per jam.
 			</p>
-			{#if sources.length > 0}
-				<ul>
-					{#each sources as s (s.id)}
-						<li>{s.label}{#if s.w !== null && app.variable !== 'angin'}<span class="w tnum">{pct(s.w)}</span>{/if}</li>
-					{/each}
-				</ul>
-			{/if}
-			<p class="basis">
-				{#if f.weights.basis === 'verified'}
-					Bobot dari verifikasi {f.weights.n_days} hari terakhir{loc.station ? ` terhadap stasiun ${loc.station.icao} (${num(loc.station.distance_km, 0)} km dari titik ini)` : ''}.
-				{:else if f.weights.basis === 'borrowed'}
-					<span class="flag">Bobot pinjaman</span>
-					Lokasi ini tidak punya stasiun observasi. Bobot diambil dari {lender ?? 'lokasi lain'} dan belum diverifikasi di sini.
-				{:else}
-					<span class="flag">Bobot rata</span>
-					Belum ada verifikasi, jadi semua sumber diberi bobot sama.
+		{/if}
+
+		{#if !lead && f.summary.confidence_label}
+			<p class="conf">
+				<ConfidenceBadge label={f.summary.confidence_label} value={f.summary.confidence} {experimental} />
+				{#if experimental}
+					<span class="fine">
+						Label ini belum terbukti membedakan prakiraan yang tepat dari yang meleset.
+						{#if loc.coverage === 'observed'}
+							<a href="{resolve('/riwayat')}{mergeSearch('', app.urlParams)}#keyakinan-h">Lihat hasil ujinya</a>
+						{/if}
+					</span>
 				{/if}
 			</p>
+		{/if}
+
+		<div class="bmkg">
+			{#if official?.o}
+				<p>
+					<strong>Prakiraan resmi BMKG</strong>
+					{dayWord(official.d)}{official.whole && official.o.complete ? '' : `, ${clockRange(official.o.from, official.o.to, app.offsetS)}`}: {bmkgPhrase(official.o, app.offsetS, zone)}.
+				</p>
+			{:else}
+				<p><strong>Prakiraan resmi BMKG</strong>{official ? ` ${dayWord(official.d)}` : ''} belum tersedia.</p>
+			{/if}
+			{#if clash?.o}
+				<p class="clash">
+					<strong>Berbeda dari {TERMS.blend}</strong> untuk {dayWord(clash.d)}:
+					{clash === official ? '' : `BMKG ${bmkgPhrase(clash.o, app.offsetS, zone)}, `}{TERMS.blend}
+					{clash.whole && clash.o.complete ? `${pct(clash.d.rain_prob)} sehari` : `paling tinggi ${pct(clash.o.blendMax)} per blok 3 jam`}. Belum bisa dinilai mana
+					yang lebih tepat; untuk keperluan resmi, rujuk BMKG.
+				</p>
+			{/if}
 		</div>
 
-		{#if f.daily.length > 0}
-			<ul class="daily">
-				{#each f.daily.slice(0, 4) as d (d.date)}
-					<li>
-						<span class="d-day">{fmtIsoDate(d.date)}</span>
-						<span class="d-t tnum">{num(d.t_min, 0)}–{num(d.t_max, 0)} °C</span>
-						<span class="d-p tnum" title="Peluang hujan harian">
-							<span class="bar" style:--p={d.rain_prob ?? 0} aria-hidden="true"></span>{pct(d.rain_prob)}
-						</span>
-						<span class="d-text">{d.text}</span>
-						{#if d.confidence_label}<span class="d-c">keyakinan {d.confidence_label}{experimental ? ' (eksperimental)' : ''}</span>{/if}
-					</li>
-				{/each}
-			</ul>
+		{#if blocks.length > 0}
+			<BlockStrip
+				{blocks}
+				variable={app.variable}
+				offsetS={app.offsetS}
+				selected={selectedT === null ? -1 : blockIndexOfStamp(blocks, selectedT)}
+				current={blockIndexNow(blocks, app.now)}
+				onselect={select}
+			/>
 		{/if}
+
+		{#if atMap}
+			<p class="atmap tnum">
+				<span>
+					{#if app.mapMissesSelection && app.cursorT !== null}{MAP_TIME.missing(`${fmtDayClock(app.cursorT, app.offsetS)} ${zone}`)}{' '}{/if}<strong>Di peta</strong>{app.mapMissesSelection ? ' sekarang' : ''}, blok {blockLabel(atMap.t, app.offsetS)}: hujan {pct(atMap.prob)} · {temp(atMap.temp)}{app.variable === 'angin'
+						? ` · angin ${kmh(atMap.ws)}${atMap.wd !== null ? ` dari ${compassLong(atMap.wd)}` : ''}`
+						: ''}
+				</span>
+				{#if !app.followingNow}<button class="btn quiet" onclick={() => app.goNow()}>Kembali ke sekarang</button>{/if}
+			</p>
+		{/if}
+		<StationNow {f} />
+
+		{#if days.length > 0}
+			<div class="daily">
+				<DayRows {days} hourly={f.hourly} {blocks} variable={app.variable} offsetS={app.offsetS} nowS={app.now} {selectedT} {experimental} {differs} onselect={select} />
+			</div>
+		{/if}
+
+		<div class="basis"><NumberBasis {f} /></div>
 	{/if}
 </Panel>
 
-
 <style>
+	.standing {
+		font-size: 12.5px;
+		color: var(--ink-2);
+	}
 	.where {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
-		gap: 8px;
+		gap: 4px 10px;
 		margin-bottom: 6px;
-	}
-	.tapnote {
-		margin: -2px 0 8px;
 	}
 	.loc {
 		font-weight: 700;
 		font-size: 15px;
 	}
+	.tap {
+		margin-bottom: 8px;
+		font-size: 12.5px;
+		color: var(--ink-2);
+	}
+	.tap.outside {
+		padding: 6px 10px;
+		border-left: 3px solid var(--soga);
+		background: var(--soga-soft);
+		color: var(--ink);
+	}
 	.sentence {
-		font-size: 21px;
-		line-height: 1.28;
+		font-size: 18px;
+		line-height: 1.3;
 		font-weight: 620;
 		font-stretch: 94%;
-		letter-spacing: -0.01em;
+		letter-spacing: -0.005em;
 		text-wrap: pretty;
-		max-width: 34em;
+		max-width: 40em;
 	}
 	.sentence.muted {
 		color: var(--ink-2);
 		font-weight: 500;
 	}
-	.meta {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: 8px 12px;
-		margin-top: 12px;
-	}
-	.period {
-		font-size: 13px;
-		color: var(--ink-2);
+	.second {
+		margin-top: 6px;
+		font-size: 14px;
+		line-height: 1.4;
 	}
 	.fine {
-		margin-top: 6px;
+		margin-top: 3px;
 		font-size: 12.5px;
+		line-height: 1.4;
 		color: var(--ink-2);
+	}
+	.conf {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		margin-top: 6px;
+	}
+	.conf .fine {
+		margin-top: 0;
+		line-height: 1.3;
 	}
 	.bmkg {
-		margin-top: 12px;
+		margin: 8px 0 10px;
 		padding-left: 10px;
 		border-left: 3px solid var(--s7);
-		font-size: 14px;
-	}
-	.sources {
-		margin-top: 14px;
 		font-size: 13px;
+		line-height: 1.4;
 	}
-	.src-head {
-		color: var(--ink-2);
+	.clash {
+		margin-top: 2px;
 	}
-	.sources ul {
-		list-style: none;
+	.atmap {
 		display: flex;
 		flex-wrap: wrap;
-		gap: 4px 6px;
-		margin: 6px 0 0;
-		padding: 0;
-	}
-	.sources li {
-		display: inline-flex;
-		align-items: baseline;
-		gap: 6px;
-		padding: 2px 8px;
-		border: 1px solid var(--line);
-		border-radius: 999px;
-		font-weight: 550;
-	}
-	.w {
-		color: var(--ink-2);
-		font-weight: 500;
-	}
-	.basis {
-		margin-top: 8px;
-		color: var(--ink-2);
-		line-height: 1.5;
-	}
-	.daily {
-		list-style: none;
-		margin: 14px 0 0;
-		padding: 0;
-		border-top: 1px solid var(--line);
-	}
-	.daily li {
-		display: grid;
-		grid-template-columns: 86px 82px 74px minmax(0, 1fr);
-		align-items: baseline;
-		gap: 2px 10px;
-		padding: 7px 0;
-		border-bottom: 1px solid var(--line);
+		align-items: center;
+		justify-content: space-between;
+		gap: 0 10px;
+		margin-top: 6px;
+		min-height: 22px;
 		font-size: 13px;
 	}
-	.d-day {
-		font-weight: 650;
+	.atmap .btn {
+		min-height: 22px;
+		padding-block: 0;
 	}
-	.d-p {
-		display: inline-flex;
-		align-items: center;
-		gap: 6px;
+	.daily {
+		margin-top: 10px;
 	}
-	.bar {
-		width: 26px;
-		height: 6px;
-		border-radius: 3px;
-		background: linear-gradient(90deg, var(--s1) calc(var(--p) * 100%), var(--line) 0);
-	}
-	.d-text {
-		color: var(--ink-2);
-		grid-column: 4;
-	}
-	.d-c {
-		grid-column: 4;
-		font-size: 12px;
-		color: var(--ink-3);
+	.basis {
+		margin-top: 10px;
 	}
 	@media (max-width: 480px) {
-		.sentence {
-			font-size: 18px;
-		}
-		.daily li {
-			grid-template-columns: 78px 76px minmax(0, 1fr);
-		}
-		.d-text,
-		.d-c {
-			grid-column: 1 / -1;
+		.conf {
+			flex-wrap: wrap;
 		}
 	}
 </style>

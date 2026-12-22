@@ -1,15 +1,22 @@
 <!--
   Kerangka aplikasi: bilah atas, isi halaman di dalam pembatas galat tingkat atas,
   dan atribusi yang selalu tampil. Laci AI dan panel simulasi dimuat malas.
+  Di sini juga dipasang perutean papan ketik, panel bantuan pintasan, dan penulisan keadaan ke URL.
 -->
 <script lang="ts">
 	import '../app.css';
 	import { onMount, type Component, type Snippet } from 'svelte';
 	import { dev } from '$app/env';
+	import { goto } from '$app/navigation';
+	import { navigating, page } from '$app/state';
 	import Attribution from '../lib/components/Attribution.svelte';
+	import ShortcutHelp from '../lib/components/ShortcutHelp.svelte';
 	import TopBar from '../lib/components/TopBar.svelte';
+	import { HELP } from '../lib/copy';
+	import { installKeyRouter, registerShortcut } from '../lib/keys';
 	import { registerServiceWorker } from '../lib/pwa';
 	import { app, IS_MOCK } from '../lib/state/app.svelte';
+	import { mergeSearch } from '../lib/util/urlstate';
 
 	let { children }: { children: Snippet } = $props();
 	let startError = $state<string | null>(null);
@@ -28,6 +35,39 @@
 		if (__API_MOCK__) {
 			void import('../lib/components/DevPanel.svelte').then((m) => (DevPanel = m.default)).catch((e) => console.warn('[simulasi] panel gagal dimuat', e));
 		}
+
+		const removeRouter = installKeyRouter(window);
+		const removeHelp = registerShortcut({
+			id: 'umum.bantuan',
+			keys: '?',
+			label: HELP.open,
+			group: 'umum',
+			order: 99,
+			run: () => (app.helpOpen = !app.helpOpen)
+		});
+		return () => {
+			removeRouter();
+			removeHelp();
+		};
+	});
+
+	// Keadaan tampilan (lokasi, waktu terpilih, tempat yang diklik) ditulis ke URL dengan mengganti
+	// entri riwayat, tidak menambahnya. Ditunda sebentar supaya menggeser slider tidak menulis URL
+	// puluhan kali, dan tidak ditulis sama sekali selama pemutaran berjalan.
+	$effect(() => {
+		if (!app.started) return;
+		const params = app.urlParams;
+		const at = page.url; // navigasi antarhalaman menghapus query; baca ulang supaya ditulis lagi
+		// menulis URL membatalkan perpindahan halaman yang masih memuat; efek ini berjalan lagi sesudahnya
+		if (app.playing || navigating.to) return;
+		const timer = setTimeout(() => {
+			const next = mergeSearch(location.search, params);
+			if (next === location.search || location.pathname !== at.pathname) return;
+			goto(`${location.pathname}${next}${location.hash}`, { shallow: true, replace: true, state: page.state }).catch(() => {
+				/* URL tidak bisa ditulis (mis. navigasi lain sedang berjalan): keadaan tetap ada di memori */
+			});
+		}, 150);
+		return () => clearTimeout(timer);
 	});
 
 	// laci AI baru diunduh ketika pertama kali dibuka
@@ -60,7 +100,7 @@
 		</div>
 	{/if}
 	{#if app.started && !app.online}
-		<p class="banner offline" role="status">Perangkat sedang luring. Yang tampil adalah data tersimpan terakhir; pembaruan dilanjutkan saat jaringan kembali.</p>
+		<p class="banner offline" role="status">Tidak ada koneksi internet. Menampilkan data tersimpan terakhir; pembaruan berlanjut otomatis saat koneksi kembali.</p>
 	{/if}
 
 	<main>
@@ -89,8 +129,15 @@
 		{/if}
 	</main>
 
-	<Attribution />
+	<div class="foot">
+		<Attribution />
+		<button class="keys-btn narrow" aria-haspopup="dialog" aria-label={HELP.open} onclick={() => (app.helpOpen = true)}>
+			{HELP.button} <kbd aria-hidden="true">?</kbd>
+		</button>
+	</div>
 </div>
+
+<ShortcutHelp bind:open={app.helpOpen} />
 
 {#if app.started}
 	{#if Chat}
@@ -161,6 +208,54 @@
 	.actions {
 		display: flex;
 		gap: 8px;
+	}
+	.foot {
+		display: flex;
+		align-items: stretch;
+		min-width: 0;
+	}
+	.foot :global(.attr) {
+		flex: 1;
+		min-width: 0;
+	}
+	.keys-btn {
+		flex: none;
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		padding: 0 12px;
+		border: 0;
+		border-top: 1px solid var(--line);
+		border-left: 1px solid var(--line);
+		background: var(--surface);
+		color: var(--ink-2);
+		font-size: 11.5px;
+		font-weight: 600;
+		cursor: pointer;
+		transition:
+			background-color var(--dur-1) var(--ease-out),
+			color var(--dur-1) var(--ease-out);
+	}
+	.keys-btn:hover {
+		background: var(--surface-2);
+		color: var(--ink);
+	}
+	.keys-btn:active {
+		background: var(--nila-soft);
+	}
+	.keys-btn:focus-visible {
+		outline-offset: -2px;
+	}
+	.keys-btn kbd {
+		min-width: 1.5em;
+		padding: 0 4px;
+		font-size: 11px;
+		line-height: 1.4;
+	}
+	@media (max-width: 760px) {
+		.keys-btn {
+			display: none; /* tanpa papan ketik fisik pintasan tidak berguna */
+		}
 	}
 	.chat-failed {
 		position: fixed;

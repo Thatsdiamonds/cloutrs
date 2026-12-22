@@ -3,12 +3,16 @@
   Ponsel: peta memenuhi layar dengan lembar bawah yang bisa ditarik (kesimpulan -> timeline -> skor).
 -->
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
+	import { quartOut } from 'svelte/easing';
+	import { fly, type TransitionConfig } from 'svelte/transition';
 	import Kesimpulan from '../lib/components/Kesimpulan.svelte';
 	import MapView from '../lib/components/MapView.svelte';
 	import Scoreboard from '../lib/components/Scoreboard.svelte';
 	import Timeline from '../lib/components/Timeline.svelte';
 	import TimeSlider from '../lib/components/TimeSlider.svelte';
+	import { TERMS } from '../lib/copy';
+	import { DUR, ease, motionMs, tween } from '../lib/motion';
 	import { app } from '../lib/state/app.svelte';
 
 	const SNAPS = [0.3, 0.58, 0.92] as const;
@@ -24,6 +28,7 @@
 		return () => {
 			app.setCompareMounted(false);
 			app.setCompareVisible(false);
+			cancelScroll();
 		};
 	});
 
@@ -41,7 +46,7 @@
 		};
 	}
 
-	// memilih titik di peta menaikkan lembar bawah supaya perbandingannya terlihat
+	// memilih lokasi di peta menaikkan lembar bawah supaya perbandingannya terlihat
 	let seenPick = app.pickSeq;
 	$effect(() => {
 		if (app.pickSeq !== seenPick) {
@@ -49,6 +54,120 @@
 			if (snap === 0) snap = 1;
 		}
 	});
+
+	/* ---------- perbandingan: muncul, dituju, ditutup ---------- */
+
+	let panelsEl = $state<HTMLDivElement | null>(null);
+	let cmpEl = $state<HTMLDivElement | null>(null);
+	let inviteBtn = $state<HTMLButtonElement | null>(null);
+	/** awal perbandingan masih di bawah tepi layar */
+	let cmpBelow = $state(false);
+	let stopScroll: (() => void) | null = null;
+
+	const place = $derived(app.locationName(app.locationId));
+
+	/** Ruang di tepi bawah yang belum dianggap "terlihat": kepala panel saja belum menunjukkan isinya. */
+	const PEEK_PX = 140;
+	function watchBelow(node: HTMLElement) {
+		if (!panelsEl || !('IntersectionObserver' in window)) return;
+		const io = new IntersectionObserver(
+			(entries) => {
+				const e = entries[entries.length - 1];
+				cmpBelow = !e.isIntersecting && e.rootBounds !== null && e.boundingClientRect.top >= e.rootBounds.bottom;
+			},
+			{ root: panelsEl, rootMargin: `0px 0px -${PEEK_PX}px 0px` }
+		);
+		io.observe(node);
+		return () => {
+			io.disconnect();
+			cmpBelow = false;
+		};
+	}
+
+	/**
+	 * Saat lokasi diganti selagi perbandingan terbuka, panelnya sebentar menjadi kerangka yang jauh
+	 * lebih pendek. Tingginya ditahan sampai data datang supaya posisi gulir tidak terlempar.
+	 */
+	const waiting = $derived([app.compare, app.scores].some((l) => l.view.snap === null && l.view.failure === null));
+	let heldH = $state(0);
+	function watchHeight(node: HTMLElement) {
+		if (!('ResizeObserver' in window)) return;
+		const ro = new ResizeObserver(() => {
+			if (!waiting) heldH = node.offsetHeight;
+		});
+		ro.observe(node);
+		return () => {
+			ro.disconnect();
+			heldH = 0;
+		};
+	}
+
+	function cancelScroll(): void {
+		stopScroll?.();
+		stopScroll = null;
+	}
+
+	/** Gulir otomatis berhenti begitu pengguna menggulir atau menekan sesuatu sendiri. */
+	function yieldToUser(node: HTMLElement) {
+		node.addEventListener('wheel', cancelScroll, { passive: true });
+		node.addEventListener('pointerdown', cancelScroll);
+		return () => {
+			node.removeEventListener('wheel', cancelScroll);
+			node.removeEventListener('pointerdown', cancelScroll);
+		};
+	}
+
+	/** Menggulir panel sampai perbandingan berada di tepi atas. Tujuannya dibaca ulang tiap bingkai karena isinya bisa baru datang. */
+	function scrollToCompare(): void {
+		const box = panelsEl;
+		if (!box || !cmpEl) return;
+		cancelScroll();
+		const from = box.scrollTop;
+		stopScroll = tween({
+			duration: DUR.move,
+			easing: ease.power2InOut,
+			onUpdate: (v) => {
+				if (cmpEl) box.scrollTop = from + (cmpEl.offsetTop - from) * v;
+			},
+			onDone: () => (stopScroll = null)
+		});
+	}
+
+	// perbandingan diminta tampil: gulir ke sana dan pindahkan fokus
+	let seenReveal = app.revealSeq;
+	$effect(() => {
+		if (app.revealSeq === seenReveal) return;
+		seenReveal = app.revealSeq;
+		void tick().then(() => {
+			if (snap === 0) snap = 1;
+			cmpEl?.focus({ preventScroll: true });
+			scrollToCompare();
+		});
+	});
+
+	/**
+	 * Perbandingan yang ditutup memudar sambil panel menggulir kembali ke kartu, baru kemudian dilepas;
+	 * tanpa itu posisi gulir melompat ketika isinya hilang. Fokus yang tadinya di dalam pindah ke
+	 * tombol pembukanya.
+	 */
+	function leave(node: HTMLElement): TransitionConfig {
+		cancelScroll();
+		const box = panelsEl;
+		const from = box?.scrollTop ?? 0;
+		if (node.contains(document.activeElement)) void tick().then(() => inviteBtn?.focus({ preventScroll: true }));
+		const duration = motionMs(DUR.slow);
+		if (duration === 0) {
+			if (box) box.scrollTop = 0;
+			return { duration };
+		}
+		return {
+			duration,
+			css: (t) => `opacity: ${t}`,
+			tick: (t) => {
+				if (box) box.scrollTop = from * (1 - ease.power2InOut(1 - t));
+			}
+		};
+	}
 
 	function onDown(e: PointerEvent) {
 		if (!pageEl) return;
@@ -103,25 +222,39 @@
 		>
 			<span aria-hidden="true"></span>
 		</button>
-		<div class="panels">
+		<div class="panels" bind:this={panelsEl} {@attach yieldToUser}>
 			<Kesimpulan />
+			{#if !app.picked && app.locationId}
+				<div class="invite" in:fly={{ y: 8, duration: motionMs(DUR.base), easing: quartOut }}>
+					<button class="btn primary" bind:this={inviteBtn} onclick={() => app.revealCompare()}>Lihat perbandingan model: {place}</button>
+					<span>atau {TERMS.click} {TERMS.location} lain di peta</span>
+				</div>
+			{/if}
 			{#if app.picked}
-				<div class="cmp" {@attach watchVisible}>
+				<div
+					class="cmp"
+					role="region"
+					aria-label="Perbandingan model: {place}"
+					tabindex="-1"
+					style:min-height={waiting && heldH > 0 ? `${heldH}px` : null}
+					bind:this={cmpEl}
+					in:fly={{ y: 12, duration: motionMs(DUR.slow), easing: quartOut }}
+					out:leave
+					{@attach watchVisible}
+					{@attach watchBelow}
+					{@attach watchHeight}
+				>
 					<Timeline />
 					<Scoreboard />
 				</div>
-			{:else}
-				<section class="invite" aria-label="Perbandingan model">
-					<span class="pin" aria-hidden="true"></span>
-					<h2>Ketuk titik di peta untuk melihat perbandingan</h2>
-					<p>Timeline tiap model, BMKG, dan observasi serta papan skornya dimuat hanya untuk lokasi yang Anda pilih.</p>
-					{#if app.locationId}
-						<button class="btn" onclick={() => app.locationId && app.setLocation(app.locationId)}>Bandingkan {app.locationName(app.locationId)}</button>
-					{/if}
-				</section>
 			{/if}
 			<button class="btn ask" onclick={() => (app.chatOpen = true)}>Tanya AI tentang prakiraan ini</button>
 		</div>
+		{#if app.picked && cmpBelow}
+			<button class="btn primary cue" transition:fly={{ y: 12, duration: motionMs(DUR.base), easing: quartOut }} onclick={() => app.revealCompare()}>
+				Perbandingan {place} ada di bawah <span aria-hidden="true">↓</span>
+			</button>
+		{/if}
 	</aside>
 </div>
 
@@ -139,6 +272,7 @@
 		min-height: 0;
 	}
 	.side {
+		position: relative;
 		display: flex;
 		flex-direction: column;
 		min-height: 0;
@@ -160,32 +294,31 @@
 		flex-direction: column;
 		border-top: 1px solid var(--line);
 	}
+	.cmp:focus-visible {
+		outline-offset: -2px;
+	}
+	/* menempel di tepi bawah selama kartu lebih tinggi dari layar, dan persis di bawah kartu bila muat */
 	.invite {
-		display: grid;
-		justify-items: center;
-		gap: 8px;
-		margin: 4px 20px 20px;
-		padding: 28px 20px;
-		border: 1px dashed var(--line-strong);
-		border-radius: var(--radius);
-		text-align: center;
+		position: sticky;
+		bottom: 0;
+		z-index: 2;
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 4px 10px;
+		padding: 10px 20px;
+		border-top: 1px solid var(--line);
+		background: var(--surface);
 		color: var(--ink-2);
-		font-size: 13.5px;
+		font-size: 13px;
 	}
-	.invite h2 {
-		font-size: 16px;
-		color: var(--ink);
-	}
-	.invite p {
-		max-width: 34em;
-	}
-	.pin {
-		width: 26px;
-		height: 26px;
-		border-radius: 50%;
-		border: 3px solid var(--nila);
-		box-shadow: 0 0 0 5px var(--nila-soft);
-		margin-bottom: 4px;
+	.cue {
+		position: absolute;
+		inset: auto 0 14px;
+		z-index: 2;
+		width: max-content;
+		margin-inline: auto;
+		box-shadow: var(--shadow);
 	}
 	.handle,
 	.ask {
@@ -211,7 +344,7 @@
 			border-top: 1px solid var(--line-strong);
 			border-radius: 12px 12px 0 0;
 			box-shadow: 0 -6px 24px rgb(0 0 0 / 0.16);
-			transition: height 0.2s ease;
+			transition: height var(--dur-2) var(--ease-out);
 		}
 		.side.dragging {
 			transition: none;

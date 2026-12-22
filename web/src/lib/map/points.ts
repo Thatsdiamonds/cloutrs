@@ -1,18 +1,31 @@
-import type { MapData, N, SkillLabel } from '../api/types';
+import type { Coverage, MapData, MapPoint, N, RainSkillLabel, SkillLabel } from '../api/types';
+import { NO_SKILL, SKILL } from '../copy';
 import type { Variable } from '../state/app.svelte';
 import { num, pct } from '../util/format';
 import { rampClass, type Ramp } from '../util/series';
 import { compass } from '../util/time';
+import { nearestSample, sampleAngleAt, sampleAt, type AxisPos } from '../util/timepos';
+
+/** Warna cincin titik: label rekam jejak, atau netral bila tidak ada klaim yang bisa dibuat. */
+export type RingTone = SkillLabel | 'neutral';
 
 export interface PointView {
 	id: string;
 	name: string;
+	/** nama tanpa keterangan kota, untuk label di peta */
+	short: string;
 	lat: number;
 	lon: number;
-	verified: boolean;
-	skill: SkillLabel | null;
-	/** teks pendek di dalam titik */
+	coverage: Coverage;
+	/** rekam jejak untuk variabel yang sedang tampil; null bila tidak dinilai */
+	skill: RainSkillLabel | null;
+	ring: RingTone;
+	/** kalimat rekam jejak untuk daftar, tooltip, dan pembaca layar */
+	skillText: string;
+	/** angka di dalam titik, tanpa satuan */
 	text: string;
+	/** satuan pendek di belakang angka: '%', '°', atau kosong */
+	unit: string;
 	/** kalimat nilai lengkap untuk daftar dan pembaca layar */
 	valueText: string;
 	cls: number;
@@ -25,60 +38,83 @@ export interface PointView {
 	wd: N;
 }
 
-export const VARIABLE_META: Record<Variable, { ramp: Ramp; lo: number; hi: number; legend: string; ticks: string[] }> = {
-	hujan: { ramp: 'r', lo: 0, hi: 1, legend: 'Peluang hujan', ticks: ['0%', '50%', '100%'] },
-	suhu: { ramp: 't', lo: 20, hi: 35, legend: 'Suhu', ticks: ['20°', '27,5°', '35°'] },
-	angin: { ramp: 'w', lo: 0, hi: 36, legend: 'Angin', ticks: ['0', '18', '36 km/jam'] }
+/**
+ * Skala tiap variabel pada peta dan pita slider. Peluang hujan pada payload peta adalah peluang
+ * ≥ 0,5 mm untuk blok 3 jam yang memuat jam itu, bukan peluang per jam atau per hari.
+ */
+export const VARIABLE_META: Record<Variable, { ramp: Ramp; lo: number; hi: number; legend: string; ticks: string[]; unit: string }> = {
+	hujan: { ramp: 'r', lo: 0, hi: 1, legend: 'Peluang hujan blok 3 jam (≥ 0,5 mm)', ticks: ['0%', '50%', '100%'], unit: '%' },
+	suhu: { ramp: 't', lo: 20, hi: 35, legend: 'Suhu', ticks: ['20 °C', '27,5', '35 °C'], unit: '°' },
+	angin: { ramp: 'w', lo: 0, hi: 30, legend: 'Kecepatan angin', ticks: ['0', '15', '30 km/jam'], unit: '' }
 };
 
-export const SKILL_TEXT: Record<SkillLabel, string> = { baik: 'baik', sedang: 'sedang', lemah: 'lemah' };
-
-/** Rentang indeks slider: sedikit ke belakang, lalu sejauh rentang waktu terpilih. */
-export function sliderRange(map: MapData, rangeH: number): { lo: number; hi: number } {
-	const last = map.times.length - 1;
-	if (last < 0) return { lo: 0, hi: 0 };
-	const now = map.times[map.now_index] ?? map.times[0];
-	let lo = map.now_index;
-	while (lo > 0 && map.times[lo - 1] >= now - 6 * 3600) lo--;
-	let hi = map.now_index;
-	while (hi < last && map.times[hi + 1] <= now + rangeH * 3600) hi++;
-	return { lo, hi };
+/**
+ * Rekam jejak sebuah titik untuk variabel yang sedang tampil. Cincin hanya berwarna bila ada label
+ * terverifikasi untuk variabel itu: angin tidak diverifikasi, 'setara' berarti tidak lebih baik dari
+ * klimatologi, dan di luar jangkauan 'observed' tidak ada rekam jejak sama sekali.
+ */
+export function ringOf(p: Pick<MapPoint, 'coverage' | 'skill'>, variable: Variable): { tone: RingTone; label: RainSkillLabel | null } {
+	const by = p.skill.by_var;
+	if (p.coverage !== 'observed' || variable === 'angin' || !by) return { tone: 'neutral', label: null };
+	const label = variable === 'hujan' ? by.rain : by.t;
+	if (label === null || label === 'setara') return { tone: 'neutral', label };
+	return { tone: label, label };
 }
 
-export function clampIndex(map: MapData, rangeH: number, wanted: number | null): number {
-	const { lo, hi } = sliderRange(map, rangeH);
-	const i = wanted ?? map.now_index;
-	return Math.min(hi, Math.max(lo, i));
+/** Kalimat rekam jejak, diawali huruf kecil supaya bisa disambung dengan koma. */
+export function skillText(p: Pick<MapPoint, 'coverage' | 'skill'>, variable: Variable): string {
+	if (p.coverage !== 'observed') return NO_SKILL.charAt(0).toLowerCase() + NO_SKILL.slice(1);
+	if (variable === 'angin') return 'angin belum diverifikasi';
+	const what = variable === 'hujan' ? 'hujan' : 'suhu';
+	const { label } = ringOf(p, variable);
+	if (label === null) return `rekam jejak ${what} belum tersedia`;
+	if (label === 'setara') return 'hujan harian 30 hari terakhir belum lebih baik daripada klimatologi';
+	const detail = variable === 'suhu' && p.skill.t_mae !== null ? `, selisih rata-rata ${num(p.skill.t_mae, 2)} °C` : '';
+	return `rekam jejak ${what} 30 hari ${SKILL[label]}${detail}`;
 }
 
-export function pointViews(map: MapData, i: number, variable: Variable): PointView[] {
+/**
+ * Nilai tiap titik pada satu posisi waktu. Posisi boleh berada di antara dua jam data (selama
+ * pemutaran): kelas warna, arah angin, dan keyakinan dibaca di antara kedua jam itu, sehingga
+ * berubah berangsur. Tulisannya selalu nilai satu jam data, karena peluang di antara dua blok
+ * tidak pernah diprakirakan. Indeks bulat tetap diterima.
+ */
+export function pointViews(map: MapData, at: number | Pick<AxisPos, 'i' | 'frac'>, variable: Variable): PointView[] {
 	const meta = VARIABLE_META[variable];
+	const pos = typeof at === 'number' ? { i: at, frac: 0 } : at;
+	const near = nearestSample(pos, map.times.length);
 	return map.points.map((p) => {
-		const rainProb = p.rain_prob[i] ?? null;
-		const t = p.t[i] ?? null;
-		const ws = p.ws[i] ?? null;
-		const wd = p.wd[i] ?? null;
-		const precip = p.precip[i] ?? null;
+		const rainProb = sampleAt(p.rain_prob, pos);
+		const t = sampleAt(p.t, pos);
+		const ws = sampleAt(p.ws, pos);
+		const wd = sampleAngleAt(p.wd, pos);
+		const precip = sampleAt(p.precip, pos);
 		const v = variable === 'hujan' ? rainProb : variable === 'suhu' ? t : ws;
-		const text = v === null ? '–' : variable === 'hujan' ? String(Math.round(v * 100)) : num(v, 0);
+		const said = (variable === 'hujan' ? p.rain_prob : variable === 'suhu' ? p.t : p.ws)[near] ?? null;
+		const text = said === null ? '–' : variable === 'hujan' ? String(Math.round(said * 100)) : num(said, 0);
 		const valueText =
 			variable === 'hujan'
-				? `peluang hujan ${pct(rainProb)}${precip !== null && precip > 0 ? `, ${num(precip, 1)} mm/jam` : ''}`
+				? `peluang hujan blok 3 jam ${pct(rainProb)}${precip !== null && precip > 0 ? `, ${num(precip, 1)} mm/jam` : ''}`
 				: variable === 'suhu'
 					? `suhu ${t === null ? 'tidak tersedia' : num(t, 1) + ' °C'}`
 					: `angin ${ws === null ? 'tidak tersedia' : num(ws, 0) + ' km/jam'}${wd !== null ? ' dari ' + compass(wd) : ''}`;
+		const ring = ringOf(p, variable);
 		return {
 			id: p.location_id,
 			name: p.name,
+			short: p.name.split(',')[0],
 			lat: p.lat,
 			lon: p.lon,
-			verified: p.verified,
-			skill: p.verified ? p.skill.label : null,
+			coverage: p.coverage,
+			skill: ring.label,
+			ring: ring.tone,
+			skillText: skillText(p, variable),
 			text,
+			unit: said === null ? '' : meta.unit,
 			valueText,
 			cls: rampClass(v, meta.lo, meta.hi),
 			ramp: meta.ramp,
-			confidence: p.confidence[i] ?? null,
+			confidence: sampleAt(p.confidence, pos),
 			rainProb,
 			precip,
 			t,

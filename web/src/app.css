@@ -33,6 +33,8 @@
 	--crit-text: #b42324;
 	--warn-soft: #fff3d1;
 	--crit-soft: #fde8e8;
+	/* wilayah peringatan dini BMKG: di luar palet status dan ramp, supaya tidak terbaca sebagai skor atau suhu */
+	--alert: #a8216b;
 
 	/* seri kategori (urutan tetap, mengikuti entitas) */
 	--s1: #257de0;
@@ -70,6 +72,25 @@
 	--radius: 4px;
 	--shadow: 0 1px 2px rgb(21 33 43 / 0.08), 0 8px 24px rgb(21 33 43 / 0.1);
 	--topbar-h: 52px;
+
+	/*
+	 * Gerak. Kurva mendekati power2/power3/expo; padanan JS ada di src/lib/motion.ts.
+	 * Masuk atau menanggapi tindakan: kurva "out". Berpindah di antara dua posisi yang terlihat:
+	 * "in-out". Keluar: --ease-in dengan kira-kira 0,6 x durasi masuk.
+	 */
+	--ease-out: cubic-bezier(0.33, 1, 0.68, 1); /* power2.out: bawaan untuk apa pun yang masuk atau menanggapi */
+	--ease-out-strong: cubic-bezier(0.25, 1, 0.5, 1); /* power3.out: permukaan besar (laci, lajur, isi panel) */
+	--ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1); /* expo.out: menyentak lalu tenang (popover, cip, pin) */
+	--ease-in-out: cubic-bezier(0.65, 0, 0.35, 1); /* power2.inOut: pindah A ke B (gulir, jendela timeline) */
+	--ease-in: cubic-bezier(0.32, 0, 0.67, 0); /* power2.in: hanya untuk keluar */
+	--dur-1: 120ms; /* hover, tekan */
+	--dur-2: 200ms; /* pertukaran warna dan opasitas, cip, popover */
+	--dur-3: 320ms; /* lipat lajur, laci, isi yang masuk */
+	--dur-4: 520ms; /* gulir panel, geser jendela timeline */
+	--dur-map: 700ms; /* gerak peta yang dipicu program */
+
+	/* warna kontrol utama atau terpilih selama ditekan: nila 6% lebih gelap */
+	--nila-press: color-mix(in srgb, var(--nila) 94%, #000);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -93,6 +114,7 @@
 		--crit-text: #f08a8a;
 		--warn-soft: #3a2f10;
 		--crit-soft: #3d1c1d;
+		--alert: #f27bb5;
 
 		--s1: #338ced;
 		--s2: #e76624;
@@ -127,6 +149,13 @@
 
 		--shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 8px 24px rgb(0 0 0 / 0.45);
 	}
+}
+
+/* porsi busur keyakinan di titik peta (0..1); didaftarkan supaya sapuannya bisa bertransisi */
+@property --conf {
+	syntax: '<number>';
+	inherits: true;
+	initial-value: 0;
 }
 
 *,
@@ -234,6 +263,82 @@ a {
 	padding-inline: 6px;
 }
 
+/*
+ * Tanggapan hover dan tekan untuk kontrol bersama. Hanya warna yang bertransisi: tombol teks
+ * tidak diperbesar atau digeser, dan cincin fokus sengaja muncul seketika karena ia penunjuk posisi.
+ * Selektornya cukup spesifik untuk menang atas aturan dasar di gaya komponen, jadi komponen tidak
+ * perlu mengulangnya. Kontrol yang nonaktif tidak menanggapi.
+ */
+.btn,
+.seg button,
+[role='tab'],
+nav a,
+.lane-btn,
+.lg,
+.trigger {
+	transition:
+		background-color var(--dur-1) var(--ease-out),
+		border-color var(--dur-1) var(--ease-out),
+		color var(--dur-1) var(--ease-out);
+}
+
+/* belum ditekan: latar netral saat hover, nila lembut saat ditekan */
+.btn:not(.primary, .quiet, [aria-pressed='true'], :disabled):hover,
+.seg button:not([aria-pressed='true'], :disabled):hover,
+[role='tab']:not([aria-selected='true'], :disabled):hover {
+	background-color: var(--surface-2);
+}
+.btn:not(.primary, [aria-pressed='true'], :disabled):active,
+.seg button:not([aria-pressed='true'], :disabled):active,
+[role='tab']:not([aria-selected='true'], :disabled):active,
+button.lg:not(:disabled):active,
+button.trigger:not(:disabled):active {
+	background-color: var(--nila-soft);
+}
+.btn.quiet:not(:disabled):hover {
+	background-color: var(--nila-soft);
+}
+[role='tab']:not([aria-selected='true'], :disabled):hover,
+nav a:not([aria-current='page']):hover,
+.lane-btn:not(:disabled):hover {
+	color: var(--ink);
+}
+
+/* utama atau sudah terpilih: hanya menanggapi tekanan, sedikit lebih gelap */
+.btn.primary:not(:disabled):active,
+.btn[aria-pressed='true']:not(:disabled):active,
+.seg button[aria-pressed='true']:not(:disabled):active {
+	background-color: var(--nila-press);
+	border-color: var(--nila-press);
+}
+
+/* kontrol bawaan peta memakai cincin fokus yang sama dengan kontrol lain */
+.maplibregl-map .maplibregl-ctrl-group button:focus:focus-visible,
+.maplibregl-map .maplibregl-ctrl-attrib-button:focus:focus-visible {
+	outline: 2px solid var(--nila);
+	outline-offset: -2px; /* ke dalam: kelompok kontrol memotong apa pun di luar tepinya */
+	box-shadow: none;
+}
+
+/* tombol papan ketik di teks bantuan */
+kbd,
+.kbd {
+	display: inline-block;
+	min-width: 1.7em;
+	padding: 1px 6px;
+	border: 1px solid var(--line-strong);
+	border-bottom-width: 2px;
+	border-radius: var(--radius);
+	background: var(--surface-2);
+	color: var(--ink);
+	font: inherit;
+	font-size: 12px;
+	font-weight: 600;
+	line-height: 1.5;
+	text-align: center;
+	white-space: nowrap;
+}
+
 /* tanda "belum terverifikasi / pinjaman": selalu teks + garis putus, bukan warna saja */
 .flag {
 	display: inline-flex;
@@ -249,11 +354,65 @@ a {
 	white-space: nowrap;
 }
 
+/* tanda "eksperimental" pada klaim yang belum tervalidasi: teks biasa dengan kontras penuh */
+.exp {
+	color: var(--ink-2);
+	font-weight: 500;
+	white-space: nowrap;
+}
+
+/*
+ * Jangkauan observasi: tiga tingkat, selalu dibedakan dengan teks dan bentuk garis, bukan warna saja.
+ * Pakai bersama label dari src/lib/copy.ts: <span class="cov" data-tier="derived">…</span>
+ */
+.cov {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	padding: 1px 7px;
+	border: 1px solid var(--line-strong);
+	border-radius: 999px;
+	background: var(--surface);
+	color: var(--ink);
+	font-size: 12px;
+	font-weight: 600;
+	white-space: nowrap;
+}
+.cov::before {
+	content: '';
+	flex: none;
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+	border: 2px solid currentColor;
+}
+.cov[data-tier='observed']::before {
+	background: currentColor;
+}
+.cov[data-tier='derived'] {
+	border-style: dashed;
+	border-color: var(--soga);
+	background: var(--soga-soft);
+	color: var(--soga);
+}
+.cov[data-tier='derived']::before {
+	border-style: dashed;
+}
+.cov[data-tier='none'] {
+	border-style: dotted;
+	background: var(--surface-2);
+	color: var(--ink-2);
+}
+.cov[data-tier='none']::before {
+	border-style: dotted;
+}
+
 .skeleton {
 	border-radius: var(--radius);
 	background: linear-gradient(90deg, var(--surface-2) 25%, var(--line) 37%, var(--surface-2) 63%);
 	background-size: 400% 100%;
-	animation: shimmer 1.4s ease infinite;
+	/* linear dengan sengaja: kurva lain membuat kilau tampak berdenyut */
+	animation: shimmer 1.4s linear infinite;
 }
 @keyframes shimmer {
 	0% {
@@ -261,6 +420,35 @@ a {
 	}
 	100% {
 		background-position: 0 0;
+	}
+}
+
+/*
+ * Popover bawaan: turun sedikit dari pemicunya saat masuk, keluar lebih cepat. Peramban tanpa
+ * @starting-style atau allow-discrete menampilkannya seketika.
+ */
+[popover] {
+	opacity: 0;
+	translate: 0 -6px;
+	transition:
+		opacity var(--dur-1) var(--ease-in),
+		translate var(--dur-1) var(--ease-in),
+		overlay var(--dur-1) allow-discrete,
+		display var(--dur-1) allow-discrete;
+}
+[popover]:popover-open {
+	opacity: 1;
+	translate: 0 0;
+	transition:
+		opacity var(--dur-2) var(--ease-out-expo),
+		translate var(--dur-2) var(--ease-out-expo),
+		overlay var(--dur-2) allow-discrete,
+		display var(--dur-2) allow-discrete;
+}
+@starting-style {
+	[popover]:popover-open {
+		opacity: 0;
+		translate: 0 -6px;
 	}
 }
 

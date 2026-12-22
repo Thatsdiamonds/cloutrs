@@ -1,27 +1,39 @@
 <!--
-  Lencana keyakinan. Nilainya selalu dari payload. Bila statusnya eksperimental,
-  lencana berbingkai putus-putus dan menyebut "eksperimental" secara tertulis.
+  Lencana keyakinan untuk peluang hujan harian. Tanpa label (jangkauan 'none' atau data belum ada)
+  tidak ada yang digambar. Selama statusnya eksperimental, lencana berbingkai putus-putus, menyebut
+  "eksperimental" secara tertulis, dan tidak menampilkan persentase: angka itu skor heuristik dan
+  mudah disangka peluang benar.
 -->
 <script lang="ts">
 	import type { ConfidenceLabel, N } from '../api/types';
+	import { TERMS } from '../copy';
 	import { pct } from '../util/format';
 
 	interface Props {
 		label: ConfidenceLabel | null;
 		value?: N;
 		experimental: boolean;
+		/** hanya batang; tulisannya tetap ada untuk pembaca layar */
+		compact?: boolean;
 	}
-	let { label, value = null, experimental }: Props = $props();
+	let { label, value = null, experimental, compact = false }: Props = $props();
+	const text = $derived(`Keyakinan ${label}${experimental ? ` (${TERMS.experimental})` : ''}`);
 </script>
 
 {#if label}
-	<span class={['badge', { experimental }]} data-level={label}>
+	<span class={compact ? 'compact' : ['badge', { experimental }]} data-level={label} title={compact ? text : undefined}>
 		<span class="pips" aria-hidden="true"><i></i><i></i><i></i></span>
-		Keyakinan {label}{#if value !== null}<span class="v tnum">{pct(value)}</span>{/if}
-		{#if experimental}<span class="x">eksperimental</span>{/if}
+		{#if compact}
+			<span aria-hidden="true">{label}</span><span class="sr-only">{text}</span>
+		{:else}
+			Keyakinan {label}
+			{#if experimental}
+				<span class="x">{TERMS.experimental}</span>
+			{:else if value !== null}
+				<span class="v tnum">{pct(value)}</span>
+			{/if}
+		{/if}
 	</span>
-{:else}
-	<span class="badge none">Keyakinan belum tersedia</span>
 {/if}
 
 <style>
@@ -29,7 +41,7 @@
 		display: inline-flex;
 		align-items: center;
 		gap: 7px;
-		padding: 3px 10px 3px 8px;
+		padding: 2px 10px 2px 8px;
 		border: 1.5px solid var(--ink);
 		border-radius: 999px;
 		font-size: 13px;
@@ -39,9 +51,12 @@
 	.badge.experimental {
 		border-style: dashed;
 	}
-	.badge.none {
-		border-color: var(--line-strong);
+	.compact {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
 		color: var(--ink-2);
+		font-size: 12px;
 		font-weight: 500;
 	}
 	.pips {

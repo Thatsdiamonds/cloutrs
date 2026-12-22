@@ -1,12 +1,12 @@
 <!--
   Pembungkus uPlot. Pustaka dimuat malas; grafik dibuat sekali lalu diperbarui di tempat:
-  data baru -> setData, rentang waktu baru -> setScale. Dibuat ulang hanya bila susunan
-  seri, tema, atau tingginya berubah. Satu sumbu y.
+  data baru -> setData, rentang waktu baru -> setScale, tinggi baru -> setSize. Dibuat ulang
+  hanya bila susunan seri atau tema berubah. Satu sumbu y.
 
   Dipakai dua cara:
-  - mandiri (halaman Riwayat): label sumbu waktu dan tooltip sendiri;
-  - sebagai lajur timeline: `syncKey` menyamakan kursor antar-lajur, `lazy` menunda
-    pembuatan sampai lajur terlihat, `onhover` melaporkan indeks waktu ke induk.
+  - mandiri (halaman Riwayat): label sumbu waktu, kursor, tooltip, dan papan ketik sendiri;
+  - terkendali (`cursorAt` diberikan, lajur timeline): penunjuk dan garis kursor milik induk,
+    grafik hanya menaruh titik baca pada jam itu. `lazy` menunda pembuatan sampai terlihat.
 -->
 <script lang="ts" module>
 	export interface ChartSeries {
@@ -16,8 +16,10 @@
 		color: string;
 		values: Array<number | null>;
 		width?: number;
-		/** 'line' (bawaan), 'points' (titik saja), 'both' */
-		mark?: 'line' | 'points' | 'both';
+		/** 'line' (bawaan), 'points' (titik saja), 'both', 'bars' (batang; tiap batang menutup selang sebelum cap waktunya) */
+		mark?: 'line' | 'points' | 'both' | 'bars';
+		/** opasitas dasar 0..1 */
+		alpha?: number;
 		hollow?: boolean;
 		dash?: number[];
 		stepped?: boolean;
@@ -25,12 +27,20 @@
 		/** digambar abu-abu tipis sebagai latar */
 		muted?: boolean;
 	}
+
+	/** Pita rendah–tinggi di belakang semua seri. */
+	export interface ChartBand {
+		lo: ReadonlyArray<number | null>;
+		hi: ReadonlyArray<number | null>;
+		/** bertangga: nilai tiap cap waktu berlaku untuk selang sebelumnya */
+		stepped?: boolean;
+	}
 </script>
 
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import type uPlotType from 'uplot';
-	import { AXIS_L, AXIS_R, tickLabel, timeSplits } from '../util/axis';
+	import { AXIS_L, AXIS_R, PLOT_PAD_B, PLOT_PAD_T, nearestIndex, tickDigits, tickLabel, timeSplits } from '../util/axis';
 	import { num } from '../util/format';
 	import { fmtDate, fmtDayClock, zoneLabel } from '../util/time';
 
@@ -46,19 +56,17 @@
 		/** epoch detik garis "sekarang"; null = tidak ada */
 		nowAt?: number | null;
 		zeroBased?: boolean;
-		yFixed?: [number, number] | null;
+		band?: ChartBand | null;
 		digits?: 0 | 1 | 2;
 		/** label sumbu waktu di bawah grafik */
 		xLabels?: boolean;
 		/** deret harian: label sumbu dan tooltip berupa tanggal, bukan jam */
 		daily?: boolean;
-		/** tooltip bawaan; lajur timeline memakai bacaan milik induknya */
-		tip?: boolean;
-		syncKey?: string | null;
 		lazy?: boolean;
-		/** fokus + panah keyboard ditangani di sini (false bila induk yang menangani) */
-		keys?: boolean;
-		onhover?: (index: number | null) => void;
+		/** waktu yang dibaca menurut induk (epoch detik; null = tidak ada). Bila diberikan, grafik tidak menanggapi penunjuk maupun papan ketik. */
+		cursorAt?: number | null;
+		/** id seri yang disorot; seri lain diredupkan */
+		focusId?: string | null;
 	}
 	let {
 		times,
@@ -71,16 +79,16 @@
 		xMax = null,
 		nowAt = null,
 		zeroBased = false,
-		yFixed = null,
+		band = null,
 		digits = 1,
 		xLabels = true,
 		daily = false,
-		tip = true,
-		syncKey = null,
 		lazy = false,
-		keys = true,
-		onhover
+		cursorAt = undefined,
+		focusId = null
 	}: Props = $props();
+
+	const controlled = $derived(cursorAt !== undefined);
 
 	let host = $state<HTMLDivElement | null>(null);
 	let lib = $state.raw<typeof uPlotType | null>(null);
@@ -97,15 +105,17 @@
 	// nilai terbaru untuk hook (hook dibuat sekali per grafik)
 	let nowAtCurrent: number | null = null;
 	let hoverCurrent: number | null = null;
+	let bandCurrent: ChartBand | null = null;
+	let lastFocus: string | null = null;
 
 	const structure = $derived(
-		series.map((s) => `${s.id}:${s.color}:${s.mark ?? 'line'}:${s.muted ? 1 : 0}:${s.width ?? 2}:${s.stepped ? 1 : 0}`).join('|') + `#${xLabels}#${yFixed}#${zeroBased}`
+		series.map((s) => `${s.id}:${s.color}:${s.mark ?? 'line'}:${s.muted ? 1 : 0}:${s.width ?? 2}:${s.alpha ?? 1}:${s.stepped ? 1 : 0}`).join('|') + `#${xLabels}#${zeroBased}#${controlled}`
 	);
 	const hasData = $derived(times.length > 1 && series.some((s) => s.values.some((v) => v !== null)));
 	const range = $derived<[number, number]>([xMin ?? times[0] ?? 0, xMax ?? times[times.length - 1] ?? 1]);
 
 	const readout = $derived(
-		tip && hover !== null && hover < times.length
+		hover !== null && hover < times.length
 			? {
 					time: daily ? fmtDate(times[hover], offsetS) : `${fmtDayClock(times[hover], offsetS)} ${zoneLabel(offsetS)}`,
 					rows: series
@@ -115,16 +125,87 @@
 			: null
 	);
 
-	/** Memindahkan kursor ke indeks waktu (null = sembunyikan). Dipanggil induk untuk keyboard, sentuhan, dan lajur non-grafik. */
-	export function cursorTo(index: number | null): void {
+	/** Memindahkan kursor ke indeks waktu (null = sembunyikan). */
+	function cursorTo(index: number | null): void {
 		if (!plot) return;
-		if (index === null || index < 0 || index >= times.length) move(plot, -10, -10);
-		else move(plot, plot.valToPos(times[index], 'x'), 8);
+		if (index === null || index < 0 || index >= times.length) plot.setCursor({ left: -10, top: -10 });
+		else plot.setCursor({ left: plot.valToPos(times[index], 'x'), top: PLOT_PAD_T });
 	}
 
-	/** setCursor(opts, fireHook, publish): argumen ketiga ada di uPlot tetapi belum ada di tipenya; false = jangan siarkan ke grup sinkron. */
-	function move(p: uPlotType, left: number, top: number): void {
-		(p.setCursor as (o: { left: number; top: number }, fire?: boolean, pub?: boolean) => void)({ left, top }, true, false);
+	/** Titik baca pada waktu milik induk; di luar jendela tampil tidak ada titik. */
+	function placeCursor(t: number | null): void {
+		cursorTo(t === null || t < range[0] || t > range[1] ? null : nearestIndex(times, t));
+	}
+
+	const baseAlpha = (s: ChartSeries): number => (s.muted ? 0.55 : (s.alpha ?? 1));
+
+	/** Seri yang disorot tampil penuh dan sedikit lebih tebal; seri lain tinggal seperlima. */
+	function applyFocus(p: uPlotType): void {
+		const on = focusId !== null && series.some((s) => s.id === focusId);
+		series.forEach((s, i) => {
+			const o = p.series[i + 1];
+			if (!o) return;
+			const hit = on && s.id === focusId;
+			o.alpha = on ? (hit ? 1 : 0.2) : baseAlpha(s);
+			if (s.mark === undefined || s.mark === 'line') o.width = (s.width ?? 2) + (hit ? 0.75 : 0);
+		});
+	}
+
+	/** Nilai terendah dan tertinggi pita di dalam jendela waktu, supaya sumbu y memuatnya. */
+	function bandExtent(): [number, number] | null {
+		const b = bandCurrent;
+		if (!b) return null;
+		let lo = Infinity;
+		let hi = -Infinity;
+		for (let i = 0; i < times.length; i++) {
+			if (times[i] < range[0] || times[i] > range[1]) continue;
+			const l = b.lo[i] ?? null;
+			const h = b.hi[i] ?? null;
+			if (l !== null && l < lo) lo = l;
+			if (h !== null && h > hi) hi = h;
+		}
+		return lo <= hi ? [lo, hi] : null;
+	}
+
+	function drawBand(up: uPlotType, fill: string): void {
+		const b = bandCurrent;
+		if (!b) return;
+		const { left, top, width: w, height: h } = up.bbox;
+		const ctx = up.ctx;
+		const x = (t: number): number => up.valToPos(t, 'x', true);
+		const y = (v: number): number => up.valToPos(v, 'y', true);
+		ctx.save();
+		ctx.beginPath();
+		ctx.rect(left, top, w, h);
+		ctx.clip();
+		ctx.fillStyle = fill;
+		ctx.globalAlpha = 0.22;
+		ctx.beginPath();
+		let i = 0;
+		while (i < times.length) {
+			if ((b.lo[i] ?? null) === null || (b.hi[i] ?? null) === null) {
+				i++;
+				continue;
+			}
+			let j = i;
+			while (j + 1 < times.length && (b.lo[j + 1] ?? null) !== null && (b.hi[j + 1] ?? null) !== null) j++;
+			// [i, j] = satu rentang tanpa jeda
+			if (b.stepped) {
+				for (let k = Math.max(1, i); k <= j; k++) {
+					const x0 = x(times[k - 1]);
+					const y1 = y(b.hi[k] as number);
+					ctx.rect(x0, y1, x(times[k]) - x0, y(b.lo[k] as number) - y1);
+				}
+			} else {
+				ctx.moveTo(x(times[i]), y(b.hi[i] as number));
+				for (let k = i + 1; k <= j; k++) ctx.lineTo(x(times[k]), y(b.hi[k] as number));
+				for (let k = j; k >= i; k--) ctx.lineTo(x(times[k]), y(b.lo[k] as number));
+				ctx.closePath();
+			}
+			i = j + 1;
+		}
+		ctx.fill();
+		ctx.restore();
 	}
 
 	function css(name: string): string {
@@ -146,20 +227,26 @@
 		const opts: uPlotType.Options = {
 			width: Math.max(160, host.clientWidth),
 			height,
-			padding: [8, AXIS_R, xLabels ? 0 : 6, 0],
+			padding: [PLOT_PAD_T, AXIS_R, xLabels ? 0 : PLOT_PAD_B, 0],
 			legend: { show: false },
 			cursor: {
-				x: true,
+				x: !controlled, // terkendali: garisnya digambar induk, sama untuk semua lajur
 				y: false,
 				drag: { x: false, y: false, setScale: false },
 				points: { size: 8, width: 2, stroke: surface },
-				...(syncKey ? { sync: { key: syncKey, scales: ['x', null] as [string, null] } } : {})
+				// menyentak ke jam data: garis kursor selalu berada di jam yang angkanya dibaca
+				move: (up, left, top) => {
+					const t = left < 0 ? undefined : up.data[0][up.posToIdx(left)];
+					return [t === undefined ? left : up.valToPos(t, 'x'), top];
+				}
 			},
 			scales: {
 				x: { time: false, range: () => range },
 				y: {
-					range: (_u, min, max) => {
-						if (yFixed) return yFixed;
+					range: (_u, dataMin, dataMax) => {
+						const b = bandExtent();
+						const min = b ? Math.min(dataMin ?? b[0], b[0]) : dataMin;
+						const max = b ? Math.max(dataMax ?? b[1], b[1]) : dataMax;
 						if (min === null || max === null || !Number.isFinite(min) || !Number.isFinite(max)) return [0, 1];
 						if (zeroBased) return [0, Math.max(1, Math.ceil(max * 1.15))];
 						const pad = Math.max(0.5, (max - min) * 0.12);
@@ -186,7 +273,7 @@
 					space: 26,
 					grid: { stroke: line, width: 1 },
 					ticks: { show: false },
-					values: (_u, splits) => splits.map((v) => num(v, Number.isInteger(v) ? 0 : 1))
+					values: (_u, splits) => splits.map((v) => num(v, tickDigits(splits)))
 				}
 			],
 			series: [
@@ -197,25 +284,27 @@
 					return {
 						label: s.label,
 						stroke: color,
-						width: mark === 'points' ? 0 : (s.width ?? 2),
-						alpha: s.muted ? 0.55 : 1,
+						width: mark === 'points' || mark === 'bars' ? 0 : (s.width ?? 2),
+						fill: mark === 'bars' ? color : undefined,
+						alpha: baseAlpha(s),
 						dash: s.dash,
 						spanGaps: s.spanGaps ?? false,
-						paths: s.stepped ? u.paths.stepped?.({ align: -1 }) : undefined,
-						points: mark === 'line' ? { show: false } : { show: true, size: 6, width: 1.5, stroke: color, fill: s.hollow ? surface : color }
+						paths: mark === 'bars' ? u.paths.bars?.({ size: [0.86, 40], align: -1 }) : s.stepped ? u.paths.stepped?.({ align: -1 }) : undefined,
+						points: mark === 'line' || mark === 'bars' ? { show: false } : { show: true, size: 6, width: 1.5, stroke: color, fill: s.hollow ? surface : color }
 					};
 				})
 			],
 			hooks: {
+				drawAxes: [(up) => drawBand(up, ink2)],
 				setCursor: [
 					(up) => {
+						if (controlled) return;
 						const i = up.cursor.idx;
 						const next = typeof i === 'number' && (up.cursor.left ?? -1) >= 0 ? i : null;
-						if (tip) tipLeft = up.cursor.left ?? 0;
+						tipLeft = up.cursor.left ?? 0;
 						if (next !== hoverCurrent) {
 							hoverCurrent = next;
-							if (tip) hover = next;
-							onhover?.(next);
+							hover = next;
 						}
 					}
 				],
@@ -254,29 +343,49 @@
 			}
 		};
 		plot = new u(opts, [times, ...series.map((s) => s.values)] as uPlotType.AlignedData, host);
+		applyFocus(plot);
 	}
 
 	$effect(() => {
 		const u = lib;
-		const key = `${structure}#${themeTick}#${height}`;
+		const key = `${structure}#${themeTick}`;
 		const s = series;
 		const tm = times;
 		const r = range;
 		const now = nowAt;
+		const b = band;
+		const focus = focusId;
+		const size = height;
+		const at = cursorAt;
 		if (!u || !host || (lazy && !seen)) return;
-		const nowChanged = now !== nowAtCurrent;
+		const redraw = now !== nowAtCurrent || focus !== lastFocus;
 		nowAtCurrent = now;
+		const bandChanged = b !== bandCurrent;
+		bandCurrent = b;
 		const rangeKey = `${r[0]}:${r[1]}`;
 		if (!plot || built !== key) {
 			build(u);
 			built = key;
-		} else if (s !== lastSeries || tm !== lastTimes) {
-			plot.setData([tm, ...s.map((x) => x.values)] as uPlotType.AlignedData); // di tempat; skala ikut dihitung ulang
-		} else if (rangeKey !== lastRange) {
-			plot.setScale('x', { min: r[0], max: r[1] });
-		} else if (nowChanged) {
-			plot.redraw(false);
+			plot?.batch(() => {}); // gambar sekarang, supaya skala sudah ada saat kursor dipasang
+		} else {
+			const p = plot;
+			const dataChanged = s !== lastSeries || tm !== lastTimes || bandChanged;
+			const rangeChanged = rangeKey !== lastRange;
+			const sizeChanged = size !== p.height;
+			if (dataChanged || redraw) applyFocus(p);
+			// kursor yang bergerak saja tidak menggambar ulang kanvas
+			if (dataChanged || rangeChanged || sizeChanged || redraw) {
+				// batch menerapkan skala baru pada panggilan ini juga; posisi kursor di bawah bergantung padanya
+				p.batch(() => {
+					if (sizeChanged) p.setSize({ width: p.width, height: size });
+					if (dataChanged) p.setData([tm, ...s.map((x) => x.values)] as uPlotType.AlignedData); // di tempat; skala ikut dihitung ulang
+					else if (rangeChanged) p.setScale('x', { min: r[0], max: r[1] });
+					else if (redraw) p.redraw(false);
+				});
+			}
 		}
+		if (at !== undefined) placeCursor(at);
+		lastFocus = focus;
 		lastSeries = s;
 		lastTimes = tm;
 		lastRange = rangeKey;
@@ -332,7 +441,7 @@
 	});
 
 	function onKey(e: KeyboardEvent) {
-		if (!keys || !plot || times.length === 0) return;
+		if (controlled || !plot || times.length === 0) return;
 		if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Escape') return;
 		e.preventDefault();
 		if (e.key === 'Escape') return cursorTo(null);
@@ -347,7 +456,7 @@
 
 <div class="chart" style:--h="{height}px">
 	<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
-	<div class="host" bind:this={host} role="img" aria-label={ariaLabel} tabindex={keys ? 0 : undefined} onkeydown={onKey}></div>
+	<div class={['host', { controlled }]} bind:this={host} role="img" aria-label={ariaLabel} tabindex={controlled ? undefined : 0} onkeydown={onKey}></div>
 	{#if loadFailed}
 		<p class="msg">Grafik tidak bisa dimuat. Nilainya tetap tersedia di tabel.</p>
 	{:else if !lib || (lazy && !seen)}
@@ -377,6 +486,14 @@
 	}
 	.host {
 		height: var(--h);
+	}
+	/* penunjuk ditangani induk */
+	.host.controlled {
+		pointer-events: none;
+	}
+	/* kursor: garis utuh nila, beda dari garis putus-putus "sekarang" */
+	.host :global(.u-hz .u-cursor-x) {
+		border-right: 1px solid var(--nila);
 	}
 	.host:focus-visible {
 		outline-offset: 4px;

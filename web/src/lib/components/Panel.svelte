@@ -51,14 +51,14 @@
 				<strong>Data lama</strong>, dibuat {status.ageS !== null ? fmtAgo(status.ageS) : 'sebelumnya'}.
 				{#if status.staleReason === 'refresh_failed' && status.failure}
 					{describeFailure(status.failure)}
-					{#if !app.online}Perangkat sedang luring.{:else if retryIn}Mencoba lagi {retryIn}.{/if}
+					{#if !app.online}Perangkat sedang tanpa koneksi.{:else if retryIn}Mencoba lagi {retryIn}.{/if}
 				{:else if status.staleReason === 'server_stale'}
 					{status.message ?? 'Server belum mendapat data baru dari sumbernya.'}
 				{:else}
 					Pembaruan dari server terlambat.
 				{/if}
 			</span>
-			<button class="btn quiet" onclick={onretry} disabled={status.refreshing}>Coba lagi</button>
+			<button class="btn quiet" onclick={onretry} disabled={status.refreshing || !app.online}>Coba lagi</button>
 		</p>
 	{:else if status.state === 'degraded'}
 		<p class="note partial" role="status">
@@ -66,7 +66,7 @@
 			<span>
 				{#if status.message}{status.message}{/if}
 				{#if status.repaired}Sebagian nilai dari server tidak lengkap dan dikosongkan.{/if}
-				{#if !status.message && !status.repaired}Sebagian sumber tidak tersedia.{/if}
+				{#if !status.message && !status.repaired}Sebagian sumber data tidak tersedia.{/if}
 			</span>
 		</p>
 	{/if}
@@ -79,9 +79,9 @@
 			<p class="state-title">Tidak bisa memuat {lower}</p>
 			<p>
 				{status.failure ? describeFailure(status.failure) : 'Terjadi galat.'}
-				{#if !app.online}Perangkat sedang luring dan belum ada salinan tersimpan.{:else if retryIn}Mencoba lagi otomatis {retryIn}.{/if}
+				{#if !app.online}Perangkat sedang tanpa koneksi dan belum ada salinan tersimpan.{:else if retryIn}Mencoba lagi otomatis {retryIn}.{/if}
 			</p>
-			<button class="btn" onclick={onretry} disabled={status.refreshing}>
+			<button class="btn" onclick={onretry} disabled={status.refreshing || !app.online}>
 				{status.refreshing ? 'Mencoba…' : 'Coba lagi'}
 			</button>
 		</div>
@@ -108,7 +108,7 @@
 
 <style>
 	.panel {
-		padding: 18px 20px 20px;
+		padding: 14px 20px 18px;
 		border-top: 1px solid var(--line);
 		min-width: 0;
 	}
@@ -197,7 +197,13 @@
 	}
 	.body {
 		min-width: 0;
-		transition: opacity 0.2s;
+		transition: opacity var(--dur-2) var(--ease-out);
+	}
+	/* isi yang menggantikan kerangka masuk berangsur; tinggi kerangka sudah mendekati tinggi isinya */
+	@starting-style {
+		.body {
+			opacity: 0;
+		}
 	}
 	.body.dim {
 		opacity: 0.6;

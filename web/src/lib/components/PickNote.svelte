@@ -1,43 +1,54 @@
 <!--
-  Keterangan pilihan: nama titik data yang dipakai dan jaraknya dari tempat yang diketuk di peta.
-  Data hanya ada di titik-titik tetap, jadi ketukan di luar radius cakupan ditandai jelas supaya
-  angkanya tidak disangka prakiraan untuk tempat yang diketuk.
+  Keterangan pilihan: lokasi yang dipakai, jaraknya dari tempat yang diklik di peta, dan jangkauan
+  observasinya. Prakiraan hanya ada untuk lokasi bernama, jadi klik yang jauh ditandai jelas supaya
+  angkanya tidak disangka prakiraan untuk tempat yang diklik.
 -->
 <script lang="ts">
+	import { COVERAGE, coverageLine, TERMS } from '../copy';
+	import { locationCoverage, tapDistance } from '../map/coverage';
 	import { app } from '../state/app.svelte';
 	import { num } from '../util/format';
 
 	interface Props {
 		/** satu baris saja, tanpa kalimat penjelasan */
 		compact?: boolean;
-		/** nama titik sudah tampil di judul panel: cukup jaraknya */
+		/** nama dan jangkauan lokasi sudah tampil di judul panel: cukup jaraknya */
 		bare?: boolean;
 	}
 	let { compact = false, bare = false }: Props = $props();
 
 	const tap = $derived(app.tapInfo);
 	const name = $derived(app.locationName(app.locationId));
-
-	function km(v: number): string {
-		if (v < 1) return 'kurang dari 1 km';
-		return `${num(v, v < 10 ? 1 : 0)} km`;
-	}
+	const dist = $derived(tap && !tap.onPoint ? tapDistance(tap.km, app.coverageKm) : null);
+	/** jangkauan tempat yang diklik; bila yang diklik lokasinya sendiri (atau dipilih lewat daftar), jangkauan lokasi itu */
+	const cov = $derived.by(() => {
+		if (tap && !tap.onPoint) return tap.coverage;
+		const loc = app.location;
+		return loc && loc.id === app.locationId ? locationCoverage(loc, app.coverageAt(loc.lat, loc.lon)) : null;
+	});
+	const covText = $derived.by(() => {
+		if (!cov) return '';
+		const line = coverageLine(cov.tier, cov.station, cov.km);
+		return dist ? `Di sana ${line.charAt(0).toLowerCase()}${line.slice(1)}` : line;
+	});
 </script>
 
 {#if app.picked && app.locationId}
 	<p class="pick">
 		{#if !bare}<strong>{name}</strong>{/if}
 		{#if tap}
-			{#if !bare}<span class="sep" aria-hidden="true">·</span>{/if}
-			<span class="tnum">
-				{#if tap.onPoint}{bare ? 'Anda mengetuk titik ini' : 'di titik ini'}{:else}{bare ? 'Titik data terdekat, ' : ''}{km(tap.km)} dari titik yang Anda ketuk{/if}
+			<span class="dist tnum">
+				{#if dist}{bare ? `Lokasi terdekat, ${dist.text}` : dist.text} dari {TERMS.clickedPlace}{:else}{bare ? 'Anda mengklik lokasi ini' : 'lokasi yang Anda klik'}{/if}
 			</span>
-			{#if tap.outside}<span class="flag">Di luar cakupan</span>{/if}
+			{#if dist?.beyond}<span class="flag">Jauh dari lokasi</span>{/if}
+		{/if}
+		{#if !bare && cov}
+			<span class="cov tnum" data-tier={cov.tier} title={COVERAGE[cov.tier].explain}>{covText}</span>
 		{/if}
 	</p>
-	{#if tap?.outside && !compact}
+	{#if dist?.beyond && !compact}
 		<p class="why">
-			Tempat yang Anda ketuk berjarak lebih dari {num(app.coverageKm, 0)} km dari titik data terdekat. Angka di sini berlaku untuk {name}, bukan untuk tempat yang Anda ketuk.
+			Tempat yang Anda klik berjarak lebih dari {num(app.coverageKm, 0)} km dari lokasi terdekat. Angka di sini berlaku untuk {name}, bukan untuk {TERMS.clickedPlace}.
 		</p>
 	{/if}
 {/if}
@@ -47,14 +58,16 @@
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
-		gap: 2px 6px;
+		gap: 3px 10px;
 		font-size: 13px;
 	}
-	.sep {
-		color: var(--ink-3);
-	}
-	.pick span:not(.flag) {
+	.dist {
 		color: var(--ink-2);
+	}
+	/* nama stasiun bisa panjang: boleh turun baris di dalam cip */
+	.cov {
+		white-space: normal;
+		border-radius: 10px;
 	}
 	.why {
 		margin-top: 4px;

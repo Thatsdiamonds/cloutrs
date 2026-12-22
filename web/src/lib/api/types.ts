@@ -81,10 +81,39 @@ export interface LocationsData {
 	bbox: Bbox;
 	/** ketukan peta yang lebih jauh dari ini ke titik terdekat ditandai 'di luar cakupan' */
 	coverage_radius_km: number;
+	/** jarak ke stasiun terdekat ≤ ini → jangkauan 'observed' */
+	observed_radius_km: number;
+	/** ≤ ini → 'derived'; lebih jauh → 'none' */
+	derived_radius_km: number;
+	/** semua stasiun observasi aktif */
+	stations: ObsStation[];
 	locations: Location[];
 }
 
 export const DEFAULT_COVERAGE_RADIUS_KM = 25;
+export const DEFAULT_OBSERVED_RADIUS_KM = 25;
+export const DEFAULT_DERIVED_RADIUS_KM = 100;
+
+/**
+ * Jangkauan observasi di sebuah titik, dari jarak ke stasiun aktif terdekat:
+ * 'observed' = stasiun mewakili titik ini, 'derived' = bobot dipinjam dari stasiun terdekat,
+ * 'none' = verifikasi tidak tersedia.
+ */
+export type Coverage = 'observed' | 'derived' | 'none';
+
+/** Stasiun observasi aktif pada daftar `LocationsData.stations`. */
+export interface ObsStation {
+	icao: string;
+	name: string;
+	lat: number;
+	lon: number;
+}
+
+export interface NearestStation {
+	icao: string;
+	name: string;
+	distance_km: number;
+}
 
 export interface Station {
 	icao: string;
@@ -103,11 +132,23 @@ export interface Location {
 	adm4: string | null;
 	station: Station | null;
 	verified: boolean;
+	/** id lokasi sumber bobot pinjaman; null bila verified atau jangkauan 'none' */
 	weights_from: string | null;
+	coverage: Coverage;
+	/** stasiun aktif terdekat; null bila tidak ada stasiun sama sekali */
+	nearest_station: NearestStation | null;
 }
 
 // 3.2 map
 export type SkillLabel = 'baik' | 'sedang' | 'lemah';
+/** 'setara' = tidak lebih baik dari klimatologi (rain_bss ≤ 0) */
+export type RainSkillLabel = SkillLabel | 'setara';
+
+/** Rekam jejak per variabel. Angin, kelembapan, dan awan tidak diverifikasi: tidak punya label. */
+export interface SkillByVar {
+	t: SkillLabel | null;
+	rain: RainSkillLabel | null;
+}
 
 export interface MapData {
 	bbox: Bbox;
@@ -122,7 +163,15 @@ export interface MapPoint {
 	lat: number;
 	lon: number;
 	verified: boolean;
-	skill: { t_mae: N; rain_bss: N; label: SkillLabel | null };
+	coverage: Coverage;
+	skill: {
+		t_mae: N;
+		rain_bss: N;
+		/** label gabungan lama; tampilan memakai `by_var` */
+		label: SkillLabel | null;
+		/** null = tidak ada verifikasi di titik ini (jangkauan bukan 'observed') */
+		by_var: SkillByVar | null;
+	};
 	rain_prob: N[];
 	precip: N[];
 	t: N[];
@@ -136,8 +185,27 @@ export type ConfidenceLabel = 'tinggi' | 'sedang' | 'rendah';
 export type ConfidenceStatus = 'experimental' | 'validated';
 export type WeightBasis = 'verified' | 'borrowed' | 'equal';
 
+/** Laporan stasiun terakhir untuk lokasi berjangkauan 'observed'. */
+export interface ObservedNow {
+	/** epoch detik laporan */
+	at: number;
+	/** ICAO stasiun */
+	station: string;
+	t: N;
+	rh: N;
+	ws: N;
+	/** arah asal angin, derajat */
+	wd: N;
+	rain: Bit;
+}
+
+/** Laporan stasiun lebih lama dari ini tidak lagi disebut "sekarang". */
+export const OBSERVED_NOW_MAX_AGE_S = 3 * 3600;
+
 export interface ForecastData {
 	location: Location;
+	/** null bila jangkauan bukan 'observed' atau laporan terakhir terlalu lama */
+	observed_now: ObservedNow | null;
 	summary: {
 		text: string;
 		confidence: N;

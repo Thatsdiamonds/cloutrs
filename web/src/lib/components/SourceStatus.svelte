@@ -1,23 +1,27 @@
-<!-- Status ringkas per sumber data + status pengambilan aplikasi. Tidak memblokir UI lain. -->
+<!--
+  Status data: pil ringkas dan rinciannya per sumber. Kalimat dan warna pil ditentukan di util/status.ts.
+  "Diperbarui" berarti kapan data terakhir diambil; kapan model cuacanya dijalankan disebut terpisah.
+-->
 <script lang="ts">
 	import { describeFailure } from '../api/failure';
 	import { isOverdue } from '../api/freshness';
 	import type { SourceHealth, SourceState } from '../api/types';
 	import { app, type Live } from '../state/app.svelte';
-	import { fmtAgo, fmtIn, fmtStamp } from '../util/time';
+	import { pillState } from '../util/status';
+	import { fmtAgo, fmtIn, fmtWhen } from '../util/time';
 	import type { GetKind } from '../api/types';
 
 	const STATE_TEXT: Record<SourceState, string> = { ok: 'Aktif', stale: 'Tertinggal', error: 'Gagal', disabled: 'Dimatikan' };
 	const STATE_MARK: Record<SourceState, string> = { ok: '●', stale: '◷', error: '✕', disabled: '○' };
-	const ROLE_TEXT = { official: 'Resmi', model: 'Model global', observation: 'Observasi' } as const;
+	const ROLE_TEXT = { official: 'Resmi', model: 'Model cuaca', observation: 'Stasiun pengamatan' } as const;
 	const KIND_TEXT: Record<GetKind, string> = {
 		locations: 'Daftar lokasi',
 		map: 'Peta',
 		alerts: 'Peringatan dini',
 		forecast: 'Prakiraan',
-		compare: 'Perbandingan model',
+		compare: 'Perbandingan',
 		scores: 'Papan skor',
-		ai_context: 'Konteks AI',
+		ai_context: 'Bahan Tanya AI',
 		history: 'Riwayat',
 		insights: 'Catatan'
 	};
@@ -36,15 +40,39 @@
 	const main = $derived(app.forecast.env ?? app.map.env);
 	const overdue = $derived(main ? isOverdue(main, app.now) : false);
 
-	const level = $derived(
-		!app.online || failing.length > 0 || overdue || main?.health.state === 'stale'
-			? 'warn'
-			: bad.length > 0 || main?.health.state === 'degraded'
-				? 'partial'
-				: main
-					? 'ok'
-					: 'idle'
+	const pill = $derived(
+		pillState({
+			online: app.online,
+			hasMain: !!main,
+			mainFailed: app.forecast.view.failure !== null || app.map.view.failure !== null,
+			health: main?.health.state ?? null,
+			overdue,
+			failing: failing.length,
+			badSources: bad.length
+		})
 	);
+	const age = $derived(main ? fmtAgo(app.now - main.generated_at) : '');
+	const pillText = $derived.by(() => {
+		switch (pill.kind) {
+			case 'loading':
+				return 'Memuat data…';
+			case 'no-data':
+				return 'Belum ada data';
+			case 'offline':
+				return pill.showAge ? `Tanpa koneksi · data ${age}` : 'Tanpa koneksi';
+			case 'waiting':
+				return 'Menunggu data pertama';
+			case 'behind':
+				return `Data tertinggal · ${age}`;
+			case 'fetch-failed':
+				return `Sebagian gagal dimuat · data ${age}`;
+			default: // 'ok' dan 'sources-failed': yang kedua dibedakan warna dan hitungan sumbernya
+				return `Diperbarui ${age}`;
+		}
+	});
+
+	/** waktu run per sumber, dari perbandingan yang sedang terbuka (payload lain tidak membawanya) */
+	const issued = $derived(new Map((app.compare.data?.series ?? []).filter((x) => x.issued_at !== null).map((x) => [x.id, x.issued_at as number])));
 
 	const groups = $derived(
 		(['official', 'model', 'observation'] as const)
@@ -53,35 +81,37 @@
 	);
 
 	function lastSeen(s: SourceHealth): string {
-		if (s.last_success_at === null) return 'belum pernah berhasil';
-		return `berhasil ${fmtAgo(app.now - s.last_success_at)}`;
+		const got = s.last_success_at === null ? 'belum pernah berhasil diambil' : `diambil ${fmtAgo(app.now - s.last_success_at)}`;
+		const run = issued.get(s.id);
+		if (run === undefined) return got;
+		return `${s.role === 'official' ? 'terbit' : 'dijalankan'} sekitar ${fmtWhen(run, app.now, app.offsetS)} · ${got}`;
 	}
 </script>
 
-<button class="trigger" popovertarget="src-status" data-level={level}>
+<button class="trigger" popovertarget="src-status" data-level={pill.level} title="Lihat status tiap sumber data">
 	<span class="dot" aria-hidden="true"></span>
-	{#if !app.online}
-		<span>Luring</span>
-	{:else if main}
-		<span class="narrow">
-			{#if failing.length > 0 || overdue || main.health.state === 'stale'}Data lama, {fmtAgo(app.now - main.generated_at)}{:else}Diperbarui {fmtAgo(app.now - main.generated_at)}{/if}
-		</span>
-		{#if active > 0}<span class={['count tnum', { bad: bad.length > 0 }]}>{okCount}/{active} sumber</span>{/if}
-	{:else}
-		<span>Status</span>
-	{/if}
+	<span class="narrow">{pillText}</span>
+	{#if pill.showCount && active > 0}<span class={['count tnum narrow', { bad: bad.length > 0 }]}>{okCount}/{active} sumber data</span>{/if}
 </button>
 
 <div id="src-status" popover class="pop">
 	<h2>Status data</h2>
 	{#if !app.online}
-		<p class="banner">Perangkat sedang luring. Yang tampil adalah salinan terakhir yang tersimpan.</p>
+		<p class="banner">Tidak ada koneksi internet. Yang tampil adalah salinan terakhir yang tersimpan.</p>
+	{:else if pill.kind === 'fetch-failed'}
+		<p class="banner">{failing.length} bagian gagal dimuat: {failing.map((l) => KIND_TEXT[l.view.kind].toLowerCase()).join(', ')}. Bagian lain tetap memakai data terbarunya.</p>
 	{/if}
 	{#if main}
-		<p class="meta">
-			Dibuat server {fmtStamp(main.generated_at, main.utc_offset_s)}. Pembaruan berikutnya dijadwalkan {fmtStamp(main.next_update_at, main.utc_offset_s)}.
-		</p>
 		{#if main.health.message}<p class="banner">{main.health.message}</p>{/if}
+		{#if pill.kind !== 'waiting'}
+			<p class="meta">
+				Data dibuat {fmtWhen(main.generated_at, app.now, main.utc_offset_s)} ({age}). Pembaruan berikutnya dijadwalkan {fmtWhen(main.next_update_at, app.now, main.utc_offset_s)}.
+			</p>
+			<p class="meta">
+				“Diperbarui” berarti kapan data diambil, bukan kapan prakiraannya dihitung: model cuaca dijalankan beberapa kali sehari, jadi isinya bisa berumur beberapa jam.
+				{#if issued.size === 0}Waktu tiap model tampil di sini setelah perbandingan sebuah lokasi dibuka.{/if}
+			</p>
+		{/if}
 	{/if}
 
 	{#each groups as g (g.role)}
@@ -97,7 +127,7 @@
 			{/each}
 		</ul>
 	{:else}
-		<p class="meta">Belum ada laporan status sumber dari server.</p>
+		<p class="meta">Belum ada laporan status sumber data dari server.</p>
 	{/each}
 
 	<h3>Pengambilan oleh aplikasi</h3>
@@ -119,7 +149,11 @@
 	<p class="meta">
 		Salinan lokal: {app.cacheBackend === 'idb' ? 'tersimpan di perangkat ini' : 'hanya di memori (hilang saat tab ditutup)'}.
 	</p>
-	<button class="btn" onclick={() => app.refreshAll()}>Periksa semua sekarang</button>
+	{#if app.online}
+		<button class="btn" onclick={() => app.refreshAll()}>Periksa semua sekarang</button>
+	{:else}
+		<p class="meta">Diperbarui otomatis saat koneksi kembali.</p>
+	{/if}
 </div>
 
 <style>
@@ -251,8 +285,8 @@
 	.btn {
 		margin-top: 10px;
 	}
-	@media (max-width: 760px) {
-		.count {
+	@media (min-width: 1101px) and (max-width: 1240px), (max-width: 760px) {
+		.count:not(.bad) {
 			display: none;
 		}
 		.trigger {

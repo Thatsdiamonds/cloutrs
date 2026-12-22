@@ -144,11 +144,12 @@ function sprinkleNulls(v: unknown, key: string, seed: { n: number }): unknown {
 function emptyData(kind: GetKind, d: Obj): Obj {
 	switch (kind) {
 		case 'map':
-			return { ...d, times: [], now_index: 0, points: (d.points as Obj[]).map((p) => ({ ...p, rain_prob: [], precip: [], t: [], ws: [], wd: [], confidence: [], skill: { t_mae: null, rain_bss: null, label: null } })) };
+			return { ...d, times: [], now_index: 0, points: (d.points as Obj[]).map((p) => ({ ...p, rain_prob: [], precip: [], t: [], ws: [], wd: [], confidence: [], skill: { t_mae: null, rain_bss: null, label: null, by_var: null } })) };
 		case 'forecast': {
 			const s = d.summary as Obj;
 			return {
 				...d,
+				observed_now: null,
 				summary: { ...s, text: '', confidence: null, confidence_label: null, sources: [], bmkg_text: null },
 				hourly: { times: [], t: [], rh: [], precip: [], ws: [], wd: [], tcc: [], rain_prob: [], confidence: [], t_spread: [], n_models: [] },
 				blocks_3h: { times: [], rain_prob: [], precip: [], confidence: [], bmkg_rain: [], bmkg_desc: [] },

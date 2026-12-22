@@ -29,7 +29,7 @@
 	<ul>
 		{#each FAULTS as f (f)}
 			<li>
-				<label><input type="checkbox" checked={active.has(f)} onchange={() => toggle(f)} /> <code>{f}</code> <span>{FAULT_LABELS[f]}</span></label>
+				<label><input type="checkbox" name="fault-{f}" checked={active.has(f)} onchange={() => toggle(f)} /> <code>{f}</code> <span>{FAULT_LABELS[f]}</span></label>
 			</li>
 		{/each}
 	</ul>
@@ -37,7 +37,7 @@
 	<ul class="kinds">
 		{#each KINDS as k (k)}
 			<li>
-				<label><input type="checkbox" checked={only?.has(k) ?? false} onchange={() => toggleKind(k)} /> {k}</label>
+				<label><input type="checkbox" name="only-{k}" checked={only?.has(k) ?? false} onchange={() => toggleKind(k)} /> {k}</label>
 			</li>
 		{/each}
 	</ul>

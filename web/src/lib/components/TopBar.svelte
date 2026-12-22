@@ -1,7 +1,13 @@
+<!-- Bilah atas: halaman, lokasi, rentang, variabel, status data. Diawali tautan lompat untuk papan ketik. -->
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
+	import type { Coverage } from '../api/types';
+	import { COVERAGE } from '../copy';
+	import { registerShortcuts } from '../keys';
 	import { app, type RangeH, type Variable } from '../state/app.svelte';
+	import { mergeSearch } from '../util/urlstate';
 	import SourceStatus from './SourceStatus.svelte';
 
 	const VARIABLES: Array<{ id: Variable; label: string }> = [
@@ -13,6 +19,31 @@
 
 	const onHistory = $derived(page.url.pathname.replace(/\/$/, '').endsWith('/riwayat'));
 	const list = $derived(app.locationList);
+	const query = $derived(mergeSearch('', app.urlParams));
+	/** Tingkat jangkauan menjadi judul kelompok, supaya nama lokasi di pemilih yang tertutup selalu utuh. */
+	const TIERS: Coverage[] = ['observed', 'derived', 'none'];
+	const groups = $derived(TIERS.map((tier) => ({ tier, items: list.filter((l) => l.coverage === tier) })).filter((g) => g.items.length > 0));
+
+	/** garis tiap model hanya ada di perbandingan, jadi sakelarnya baru "menyala" bila perbandingan terbuka */
+	const linesOn = $derived(app.picked && app.compareModels);
+
+	let select = $state<HTMLSelectElement | null>(null);
+
+	/** Memindahkan fokus ke sebuah wilayah halaman, supaya Tab berikutnya melanjutkan dari sana. */
+	function jump(selector: string, fallback = 'main') {
+		const el = document.querySelector<HTMLElement>(selector) ?? document.querySelector<HTMLElement>(fallback);
+		if (!el) return;
+		if (el.tabIndex < 0 && !el.hasAttribute('tabindex')) el.tabIndex = -1;
+		el.focus();
+	}
+	const jumpDetails = () => jump(onHistory ? 'main > .page' : 'aside.side .panels');
+
+	onMount(() =>
+		registerShortcuts([
+			{ id: 'umum.lokasi', keys: '/', label: 'Pindah ke pemilih lokasi', group: 'umum', order: 1, run: () => select?.focus() },
+			{ id: 'umum.rincian', keys: 'd', label: 'Lompat ke rincian', group: 'umum', order: 2, run: jumpDetails }
+		])
+	);
 
 	function pickLocation(e: Event) {
 		app.setLocation((e.currentTarget as HTMLSelectElement).value);
@@ -23,33 +54,42 @@
 	}
 	function setRange(r: RangeH) {
 		app.rangeH = r;
-		app.timeIndex = null;
+		// waktu terpilih dipertahankan selama masih di dalam rentang yang baru
+		const times = app.map?.data?.times;
+		if (times?.length && app.cursorT !== null && app.cursorT > times[app.mapWindow.hi]) app.cursorT = null;
 		app.savePrefs();
 	}
-	function toggleCompare() {
-		app.compareModels = !app.compareModels;
+	function toggleLines() {
+		app.compareModels = !linesOn;
 		app.savePrefs();
+		if (!app.picked) app.revealCompare(); // belum ada perbandingan: buka dulu, supaya akibatnya terlihat
 	}
 </script>
 
 <header class="bar">
+	<div class="skips">
+		<button class="btn" onclick={jumpDetails}>{onHistory ? 'Lompat ke isi' : 'Lompat ke rincian'}</button>
+		{#if !onHistory}<button class="btn" onclick={() => jump('.maplibregl-canvas', '.mapcol')}>Lompat ke peta</button>{/if}
+	</div>
 	<div class="lead">
-		<a class="brand" href={resolve('/')} aria-label="Clout, halaman prakiraan">Clout</a>
+		<a class="brand" href="{resolve('/')}{query}" aria-label="Clout, halaman prakiraan">Clout</a>
 		<nav aria-label="Halaman">
-			<a href={resolve('/')} aria-current={onHistory ? undefined : 'page'}>Prakiraan</a>
-			<a href={resolve('/riwayat')} aria-current={onHistory ? 'page' : undefined}>Riwayat</a>
+			<a href="{resolve('/')}{query}" aria-current={onHistory ? undefined : 'page'}>Prakiraan</a>
+			<a href="{resolve('/riwayat')}{query}" aria-current={onHistory ? 'page' : undefined}>Riwayat</a>
 		</nav>
 	</div>
 
 	<div class="controls">
 		<label class="field">
 			<span class="sr-only">Lokasi</span>
-			<select value={app.locationId ?? ''} onchange={pickLocation} disabled={list.length === 0} aria-label="Lokasi">
+			<select name="lokasi" bind:this={select} value={app.locationId ?? ''} onchange={pickLocation} disabled={list.length === 0} aria-label="Lokasi">
 				{#if list.length === 0}
 					<option value="">Memuat lokasi…</option>
 				{/if}
-				{#each list as l (l.id)}
-					<option value={l.id}>{l.name}{l.verified ? '' : ' (belum terverifikasi)'}</option>
+				{#each groups as g (g.tier)}
+					<optgroup label={COVERAGE[g.tier].label}>
+						{#each g.items as l (l.id)}<option value={l.id}>{l.name}</option>{/each}
+					</optgroup>
 				{/each}
 			</select>
 		</label>
@@ -67,16 +107,21 @@
 				{/each}
 			</div>
 
-			<button class="btn toggle" aria-pressed={app.compareModels} onclick={toggleCompare}>
+			<button
+				class="btn toggle"
+				aria-pressed={linesOn}
+				title={app.picked ? 'Tampilkan atau sembunyikan garis tiap model di perbandingan' : 'Membuka perbandingan dengan garis tiap model'}
+				onclick={toggleLines}
+			>
 				<span class="lines" aria-hidden="true"></span>
-				Bandingkan model
+				Garis tiap model
 			</button>
 		{/if}
 	</div>
 
 	<div class="tail">
 		{#if app.started}<SourceStatus />{/if}
-		<button class="btn ai" aria-expanded={app.chatOpen} aria-controls="chat" onclick={() => (app.chatOpen = !app.chatOpen)}>Tanya AI</button>
+		<button id="ai-open" class="btn ai" aria-expanded={app.chatOpen} aria-controls="chat" onclick={() => (app.chatOpen = !app.chatOpen)}>Tanya AI</button>
 	</div>
 </header>
 
@@ -121,6 +166,27 @@
 		color: var(--ink);
 		border-bottom-color: var(--nila);
 	}
+	/* tautan lompat: baru terlihat ketika mendapat fokus, dan menutupi bilah tanpa menggeser isinya */
+	.skips {
+		position: absolute;
+		left: 12px;
+		top: 50%;
+		z-index: 1;
+		display: flex;
+		gap: 6px;
+		transform: translateY(-50%);
+	}
+	.skips:not(:focus-within) {
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+	}
+	.skips .btn {
+		border-color: var(--nila);
+		box-shadow: var(--shadow);
+		white-space: nowrap;
+	}
 	.controls {
 		display: flex;
 		align-items: center;
@@ -128,9 +194,15 @@
 		min-width: 0;
 		flex: 1;
 	}
+	/* pemilih lokasi yang menyempit lebih dulu, supaya kontrol lain tidak menindih pil status */
+	.field {
+		flex: 0 1 240px;
+		min-width: 130px;
+	}
 	select {
+		width: 100%;
 		min-height: 32px;
-		max-width: 240px;
+		text-overflow: ellipsis;
 		padding: 4px 28px 4px 10px;
 		border: 1px solid var(--line-strong);
 		border-radius: var(--radius);
@@ -164,7 +236,11 @@
 		color: var(--nila-ink);
 	}
 	.seg button:focus-visible {
-		outline-offset: -2px;
+		outline-offset: -3px;
+	}
+	/* cincin fokus tetap terbaca di atas latar terpilih */
+	.seg button[aria-pressed='true']:focus-visible {
+		outline-color: var(--nila-ink);
 	}
 	.toggle {
 		flex: none;
@@ -227,7 +303,8 @@
 		.lead {
 			gap: 12px;
 		}
-		select {
+		.field {
+			flex: none;
 			max-width: 170px;
 		}
 	}

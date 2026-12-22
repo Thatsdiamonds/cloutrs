@@ -4,8 +4,8 @@
 </script>
 
 <div class="err" role="alert">
-	<h1>{page.status === 404 ? 'Halaman tidak ditemukan' : 'Terjadi galat'}</h1>
-	<p>{page.error?.message ?? ''}</p>
+	<h1>{page.status === 404 ? 'Halaman tidak ditemukan' : 'Halaman ini gagal dibuka'}</h1>
+	<p>{page.status === 404 ? 'Alamat ini tidak ada di Clout.' : 'Data tersimpan Anda aman. Muat ulang halaman, atau kembali ke prakiraan.'}</p>
 	<a class="btn primary" href={resolve('/')}>Kembali ke prakiraan</a>
 </div>
 
