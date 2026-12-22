@@ -22,9 +22,19 @@ VARS = {
     "wind_speed_10m": ("ws", 0.0, 300.0),
     "wind_direction_10m": ("wd", 0.0, 360.0),
     "cloud_cover": ("tcc", 0.0, 100.0),
+    # Tidak semua model punya: AIFS tanpa hembusan dan CAPE, jarak pandang hanya dari tiga model. Yang tidak ada tetap kosong.
+    "pressure_msl": ("pmsl", 850.0, 1100.0),
+    "wind_gusts_10m": ("gust", 0.0, 400.0),
+    "visibility": ("vis", 0.0, 500_000.0),
+    "cape": ("cape", 0.0, 20_000.0),
+    "cloud_cover_low": ("lcc", 0.0, 100.0),
+    "cloud_cover_mid": ("mcc", 0.0, 100.0),
+    "cloud_cover_high": ("hcc", 0.0, 100.0),
 }
 BACKFILL_VARS = ("temperature_2m", "precipitation")
-VALUE_FIELDS = ("t", "rh", "precip", "ws", "wd", "tcc")
+BACKFILL_EXTRA_VARS = ("pressure_msl", "wind_gusts_10m", "visibility", "cape")      # arsipnya tidak punya awan per lapisan
+VALUE_FIELDS = ("t", "rh", "precip", "ws", "wd", "tcc")     # penentu "isi sama": variabel tambahan bisa kosong pada baris lama
+DIGEST_FIELDS = tuple(name for name, _, _ in VARS.values())
 SAME_VALUE_TOL = 0.01       # nilai di DB disimpan 4 byte; perubahan terkecil dari Open-Meteo 0,1
 
 
@@ -83,7 +93,7 @@ def _last_hour(issued_at: datetime, now: datetime) -> datetime:
 
 
 def _digest(points: list[FcPoint]) -> str:
-    return content_hash(json.dumps([[p.valid_at.isoformat(), p.t, p.rh, p.precip, p.ws, p.wd, p.tcc] for p in points]))
+    return content_hash(json.dumps([[p.valid_at.isoformat(), *(getattr(p, name) for name in DIGEST_FIELDS)] for p in points]))
 
 
 def same_values(points: list[FcPoint], stored: dict[datetime, tuple]) -> bool:
@@ -181,11 +191,16 @@ def fetch_forecast(
 
 
 def fetch_previous_runs(
-    fetcher: Fetcher, loc: Location, models: list[Source], start: date, end: date, data_dir, now: datetime
+    fetcher: Fetcher, loc: Location, models: list[Source], start: date, end: date, data_dir, now: datetime, extra_only: bool = False,
 ) -> list[BackfillSeries]:
-    """Prakiraan lampau per lead: variabel polos = run terakhir (bucket 0), previous_dayN = bucket N."""
+    """Prakiraan lampau per lead: variabel polos = run terakhir (bucket 0), previous_dayN = bucket N.
+
+    `extra_only` hanya meminta variabel tambahan, untuk melengkapi arsip yang suhu dan hujannya sudah tersimpan.
+    """
+    needed = BACKFILL_EXTRA_VARS if extra_only else BACKFILL_VARS       # jam tanpa satu pun dari ini dilewati
+    wanted = BACKFILL_EXTRA_VARS if extra_only else (*BACKFILL_VARS, *BACKFILL_EXTRA_VARS)
     hourly = []
-    for var in BACKFILL_VARS:
+    for var in wanted:
         hourly += [var, f"{var}_previous_day1", f"{var}_previous_day2"]
     params = {
         "latitude": f"{loc.lat:.4f}",
@@ -205,17 +220,15 @@ def fetch_previous_runs(
     out: list[BackfillSeries] = []
     for m in models:
         for bucket, suffix in ((0, ""), (1, "_previous_day1"), (2, "_previous_day2")):
-            t_col = _series(data, f"temperature_2m{suffix}", m.code, len(models) == 1)
-            p_col = _series(data, f"precipitation{suffix}", m.code, len(models) == 1)
+            cols = {var: _series(data, f"{var}{suffix}", m.code, len(models) == 1) for var in wanted}
             series = BackfillSeries(m.code, loc.code, bucket)
             for i, valid in enumerate(times):
                 if valid >= cutoff:
                     break
-                t = bounded(t_col[i], -20.0, 55.0) if i < len(t_col) else None
-                p = bounded(p_col[i], 0.0, 500.0) if i < len(p_col) else None
-                if t is None and p is None:
+                vals = {var: bounded(col[i], *VARS[var][1:]) if i < len(col) else None for var, col in cols.items()}
+                if all(vals[var] is None for var in needed):
                     continue
-                series.points.append(FcPoint(valid_at=valid, t=t, precip=p))
+                series.points.append(FcPoint(valid_at=valid, **{VARS[var][0]: v for var, v in vals.items()}))
             if series.points:
                 out.append(series)
     return out

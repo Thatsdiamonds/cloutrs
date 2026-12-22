@@ -1,10 +1,15 @@
 """Parser sumber harus menghasilkan rekaman kanonik dan tahan terhadap isi yang rusak."""
 import json
+import re
+from contextlib import nullcontext
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
+from clout import db, store
+from clout.db import MIGRATIONS_DIR
 from clout.http import FetchError
-from clout.records import bounded, num
+from clout.records import FcPoint, bounded, num
 from clout.sources import bmkg, bmkg_alerts, metar, openmeteo
 
 NOW = datetime(2026, 12, 22, 8, 0, tzinfo=UTC)
@@ -138,3 +143,126 @@ def test_feed_filters_to_covered_provinces():
       <item><title>Hujan Lebat di Jawa Tengah</title><link>javascript:alert(1)</link></item>
     </channel></rss>"""
     assert [link[-5:] for _, link in bmkg_alerts.parse_feed(feed)] == ["b.xml", "c.xml"]
+
+
+# --------------------------------------------------------------------------- variabel tambahan
+
+def test_metar_pressure_returns_the_reported_whole_hpa():
+    # 29.80 inHg × 33,86389 = 1009,14; 29.83 → 1010,16; 29.68 → 1005,08
+    assert [metar.qnh_hpa(x) for x in ("29.80", "29.83", "29.68")] == [1009.0, 1010.0, 1005.0]
+    assert metar.qnh_hpa("M") is None and metar.qnh_hpa(None) is None and metar.qnh_hpa("2.98") is None
+    for q in range(990, 1030):
+        assert metar.qnh_hpa(f"{q / metar.HPA_PER_INHG:.2f}") == q, "dua desimal inHg cukup untuk mengembalikan hPa bulat"
+
+
+def test_metar_visibility_returns_the_reported_step_and_is_capped():
+    # 3.11 mil × 1609,344 = 5005 m; 0.31 → 499 m; 2.42 → 3895 m; 6.21 → 9994 m (tertulis 9999 = 10 km atau lebih)
+    assert [metar.visibility_m(x) for x in ("3.11", "0.31", "2.42", "4.97", "6.21")] == [5000.0, 500.0, 3900.0, 8000.0, 10000.0]
+    assert metar.visibility_m("9.00") == 10000.0 and metar.visibility_m("0.00") == 0.0
+    assert metar.visibility_m("M") is None and metar.visibility_m("") is None
+    for m in [*range(50, 800, 50), *range(800, 5000, 100), *range(5000, 10_000, 1000)]:
+        assert metar.visibility_m(f"{m / metar.M_PER_MILE:.2f}") == m
+
+
+@pytest.mark.parametrize("row,expected", [
+    ({"skyc1": "FEW", "skyl1": "1800.00", "skyc2": "BKN", "skyl2": "8000.00", "skyc3": "M", "skyl3": "M"}, "FEW018 BKN080"),
+    ({"skyc1": "SCT", "skyl1": "M"}, "SCT///"),
+    ({"skyc1": "VV", "skyl1": "200.00"}, "VV002"),
+    ({"skyc1": "NSC", "skyl1": "M"}, "NSC"),
+    ({"skyc1": "NCD", "skyl1": "M"}, "NCD"),
+    ({"skyc1": "M", "skyl1": "M", "metar": "WADY 250000Z 23004KT CAVOK 28/26 Q1012"}, "CAVOK"),
+    ({"skyc1": "M", "skyl1": "M", "metar": "WADY 250000Z 23004KT 8000 28/26 Q1012"}, None),
+    ({"skyc1": "", "skyl1": ""}, None), ({}, None),
+])
+def test_metar_cloud_groups(row, expected):
+    assert metar.sky_text(row) == expected
+
+
+def test_metar_without_a_gust_group_is_not_zero_gust():
+    head = "station,valid,tmpf,gust,alti,vsby,skyc1,skyl1\n"
+    obs = metar.parse_csv(head + "WARR,2026-12-19 07:00,78.80,32.00,29.77,0.25,FEW,1800.00\nWARR,2026-12-19 07:30,78.80,M,M,M,M,M\n")
+    assert obs[0].gust == pytest.approx(59.264) and (obs[0].qnh, obs[0].vis, obs[0].sky) == (1008.0, 400.0, "FEW018")
+    assert (obs[1].gust, obs[1].qnh, obs[1].vis, obs[1].sky) == (None, None, None, None)
+    old = metar.parse_csv("station,valid,tmpf\nWARR,2026-12-19 07:00,78.80\n")[0]
+    assert old.t == pytest.approx(26.0) and (old.gust, old.qnh, old.vis, old.sky) == (None, None, None, None)
+
+
+class _Replies:
+    """Pengganti Fetcher: jawaban tetap, parameter permintaannya dicatat."""
+    def __init__(self, body: dict):
+        self.body, self.params = body, None
+
+    def get(self, url, params=None, **_):
+        if "meta.json" in url:
+            raise FetchError("tidak ada meta")
+        self.params = params
+        return json.dumps(self.body).encode()
+
+
+def _setting(tmp_path):
+    from clout.config import Location, Source
+    loc = Location("x", "X", "", -7.0, 112.0)
+    return loc, [Source("a", "open-meteo", "A", "model"), Source("b", "open-meteo", "B", "model")], tmp_path
+
+
+def test_openmeteo_model_without_a_variable_stays_empty(tmp_path):
+    loc, models, data_dir = _setting(tmp_path)
+    hourly = {"time": ["2026-12-22T09:00"], "temperature_2m_a": [28.0], "temperature_2m_b": [27.0], "pressure_msl_a": [1009.4], "pressure_msl_b": [2.0],
+              "wind_gusts_10m_a": [31.3], "wind_gusts_10m_b": [None], "cape_a": [0.0], "visibility_a": [24140.0], "cloud_cover_low_a": [45]}
+    runs, errors = openmeteo.fetch_forecast(_Replies({"hourly": hourly}), [loc], models, data_dir, NOW)
+    a, b = (r.points[0] for r in runs)
+    assert not errors and (a.pmsl, a.gust, a.cape, a.vis, a.lcc, a.mcc) == (1009.4, 31.3, 0.0, 24140.0, 45.0, None)
+    assert (b.t, b.pmsl, b.gust, b.cape, b.vis, b.lcc) == (27.0, None, None, None, None, None), "2 hPa bukan tekanan yang mungkin"
+
+
+def test_previous_runs_extra_only_asks_for_the_new_variables(tmp_path):
+    loc, models, data_dir = _setting(tmp_path)
+    hourly = {"time": ["2026-12-20T00:00", "2026-12-20T01:00"], "pressure_msl_previous_day1_a": [1009.0, None], "cape_previous_day1_a": [120.0, None]}
+    replies = _Replies({"hourly": hourly})
+    out = openmeteo.fetch_previous_runs(replies, loc, models, NOW.date(), NOW.date(), data_dir, NOW, extra_only=True)
+    assert "temperature_2m" not in replies.params["hourly"] and "wind_gusts_10m_previous_day2" in replies.params["hourly"]
+    assert [(s.source, s.lead_bucket, len(s.points)) for s in out] == [("a", 1, 1)]
+    assert (out[0].points[0].pmsl, out[0].points[0].cape, out[0].points[0].vis, out[0].points[0].t) == (1009.0, 120.0, None, None)
+    assert openmeteo.fetch_previous_runs(replies, loc, models, NOW.date(), NOW.date(), data_dir, NOW) == [], "jam tanpa suhu dan hujan tidak dibuat"
+
+
+def test_unchanged_run_is_recognised_when_the_stored_row_has_no_extra_values():
+    points = [FcPoint(NOW, t=28.0, rh=80.0, precip=0.0, ws=5.0, wd=90.0, tcc=50.0, pmsl=1009.0)]
+    assert openmeteo.same_values(points, {NOW: (28.0, 80.0, 0.0, 5.0, 90.0, 50.0)})
+    assert openmeteo._digest(points) != openmeteo._digest([FcPoint(NOW, t=28.0, rh=80.0, precip=0.0, ws=5.0, wd=90.0, tcc=50.0)]), (
+        "isi tambahan harus membuat run disimpan ulang")
+
+
+def test_new_columns_follow_the_canonical_fields():
+    p = FcPoint(NOW, t=28.0, rain=1, wx="x", pmsl=1009.4, lcc=44.6, hcc=0.0)
+    row = dict(zip(store._FV_FIELDS, store._fv_values(p), strict=True))
+    assert (row["t"], row["pmsl"], row["lcc"], row["mcc"], row["hcc"], row["gust"]) == (28.0, 1009.4, 45, None, 0, None)
+
+
+def test_every_migration_only_adds_nullable_columns_after_the_first():
+    first, *later = sorted(MIGRATIONS_DIR.glob("*.sql"))
+    assert first.name == "0001_init.sql" and later
+    for path in later:
+        sql = re.sub(r"--.*", "", path.read_text(encoding="utf-8")).upper()
+        assert not re.search(r"\b(DROP|DELETE|UPDATE|TRUNCATE|RENAME|NOT NULL|DEFAULT|ALTER COLUMN)\b", sql), path.name
+        assert sql.count("ADD COLUMN") == sql.count("ADD COLUMN IF NOT EXISTS") > 0, "aman dijalankan ulang"
+
+
+def test_migrate_runs_each_file_once(tmp_path, monkeypatch):
+    (tmp_path / "0001_a.sql").write_text("A")
+    (tmp_path / "0002_b.sql").write_text("B")
+    monkeypatch.setattr(db, "MIGRATIONS_DIR", tmp_path)
+    done, ran = {"0001_a.sql"}, []
+
+    class Cursor:
+        def execute(self, sql, args=()):
+            if args:
+                done.add(args[0])
+            elif sql in ("A", "B"):
+                ran.append(sql)
+
+        def fetchall(self):
+            return [(name,) for name in done]
+
+    conn = SimpleNamespace(cursor=lambda: nullcontext(Cursor()), commit=lambda: None)
+    assert db.migrate(conn) == ["0002_b.sql"] and db.migrate(conn) == [] and ran == ["B"]

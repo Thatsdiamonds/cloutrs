@@ -77,19 +77,27 @@ class FakeDb:
         if "PARTITION BY r.source_id" in sql:
             return [(c, self.now - 9 * H, False, self.now, 96) for c in CODES]
         if "GROUP BY 1, 2, 3, 4" in sql:
-            return [(1, "a", 1, True, 48, self.now - 48 * H, self.now, 48, 0, 48, 0, 0, 0, 0)]
+            return [(1, "a", 1, True, 48, self.now - 48 * H, self.now, 48, 0, 48, 0, 0, 0, 0, 48, 24, 0, 0, 0, 0, 0)]
         if "FROM observations GROUP BY station" in sql:
-            return [("WAHS", 960, self.now - 960 * H, self.now, 960, 960, 960, 960, 80)]
+            return [("WAHS", 960, self.now - 960 * H, self.now, 960, 960, 960, 960, 80, 950, 3, 955, 940)]
         if "SELECT source_key, consecutive_failures" in sql:
             return [("a", 0), ("b", 2)]
-        if "rh, ws, wd, rain, raw_wx FROM observations" in sql:
-            return [(at, 28.0 + self.wave(at), 80.0, 9.3, 300.0, int(self.wet(at)), "-RA" if self.wet(at) else None)
+        if "raw_wx, qnh, gust, vis, sky FROM observations" in sql:
+            return [(at, 28.0 + self.wave(at), 80.0, 9.3, 300.0, int(self.wet(at)), "-RA" if self.wet(at) else None,
+                     1009.0, None, 4000.0 if self.wet(at) else 10000.0, "SCT015")
                     for at in (self.now.replace(minute=0) - k * H for k in range(960, -1, -1))]
         if "FROM forecast_runs" in sql:
             return [(c, self.now - self.ages.get(c, 9) * H, False) for c in CODES]
         if "FROM source_status" in sql:
             return [("bmkg_alerts", "Peringatan dini BMKG", "official", NOW, NOW, None, 0),
                     *((c, f"Model {c.upper()}", "model", NOW, NOW, None, 0) for c in CODES)]
+        if "JOIN observations o" in sql:        # tiap model 0,5 hPa di atas stasiun, 480 jam = 20 hari
+            times = [(self.now.replace(minute=0) - k * H).timestamp() for k in range(480)]
+            return [(IDS[c], 1, times, [1009.5] * 480, [1009.0] * 480, [None] * 480, [10000.0] * 480) for c in CODES]
+        if "SELECT DISTINCT ON (source_id, valid_at)" in sql and "pmsl" in sql:     # model d tanpa hembusan dan CAPE
+            hours = int((min(args[3], self.now.replace(minute=0) + 62 * H) - args[2]) / H)
+            return [(IDS[c], args[2] + (k + 1) * H, 1009.0 + i, None if c == "d" else 20.0 + i, 24140.0 if c == "a" else None,
+                     None if c == "d" else 1000.0 * i, 10, 20, None) for i, c in enumerate(CODES) for k in range(hours)]
         if "SELECT DISTINCT ON (source_id, valid_at)" in sql or "AND lead_bucket = %s ORDER BY source_id" in sql:
             first, last = args[2], min(args[3], self.now.replace(minute=0) + 62 * H)
             hours = int((last - first) / H)
@@ -236,6 +244,31 @@ def test_analysis_agrees_with_the_forecast_and_the_scores(built):
     assert a["station"]["icao"] == "WAHS" and a["inventory"]["observations"]["rows"] == 960 and a["notes"] == {"verification": None, "station": None}
     assert {s["id"]: s["consecutive_failures"] for s in a["sources"]} == {"a": 0, "b": 2, "c": 0, "d": 0}, "tanpa adm4 tidak ada BMKG"
     assert a["runs"][0]["n_values"] == 96 and a["inventory"]["forecasts"][0]["filled"]["rh"] == 0
+
+
+def test_analysis_extra_variables_are_shown_but_never_used(built, monkeypatch):
+    result, payloads = built(FakeDb(ages={"b": 50}), THREE)
+    assert result["errors"] == {}
+    a = payloads["analysis"]["data"]
+    x, now, days = a["extra"], a["hourly"]["now_index"], a["daily"]["dates"]
+    assert [row[now] for row in x["hourly"]["pmsl"]] == [1009.0, 1010.0, 1011.0, 1012.0], "model yang terlalu lama tetap terlihat"
+    assert [row[now] for row in x["hourly"]["gust"]] == [20.0, 21.0, 22.0, None] and [row[now] for row in x["hourly"]["cape"]] == [0, 1000, 2000, None]
+    assert (x["hourly"]["stats"]["pmsl"]["n"][now], x["hourly"]["stats"]["gust"]["n"][now], x["hourly"]["stats"]["vis"]["n"][now]) == (3, 2, 1)
+    n = len(a["hourly"]["times"])
+    assert all(len(row) == n for name in analysis.EXTRA_VARS for row in x["hourly"][name]) and "cape" not in x["hourly"]["stats"]
+    assert all(len(row) == len(days) for matrix in x["daily"].values() for row in matrix) and x["daily"]["vis_min"][0][0] == 24140
+    assert {len(v) for v in x["station"]["recent"].values()} == {len(a["station"]["recent"]["times"])} and x["station"]["recent"]["base_m"][0] == 457
+    assert x["check"]["rows"][0] == {"var": "pmsl", "lead": "d1", "id": "a", "n_hours": 480, "n_days": 21, "bias": 0.5, "mae": 0.5,
+                                     "n_below": None, "mae_cap": None} and len(x["check"]["rows"]) == 4
+    assert a["inventory"]["forecasts"][0]["filled"] | {"pmsl": 48, "gust": 24, "cape": 0} == a["inventory"]["forecasts"][0]["filled"]
+    assert a["inventory"]["observations"]["filled"]["gust"] == 3
+    for key in ("analysis:pati", "analysis:rembang"):
+        other = payloads[key]["data"]["extra"]
+        assert other["station"] is other["check"] is None and other["hourly"]["pmsl"][0][now] == 1009.0
+    # payload lain sama persis, apa pun isi variabel tambahannya
+    monkeypatch.setattr(analysis, "load_extra", lambda *_: (_ for _ in ()).throw(ValueError("rusak")))
+    _, without = built(FakeDb(ages={"b": 50}), THREE)
+    assert {k: v for k, v in payloads.items() if not k.startswith("analysis")} == without
 
 
 def test_analysis_of_borrowed_and_unverified_locations(built):

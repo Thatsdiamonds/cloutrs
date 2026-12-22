@@ -586,6 +586,8 @@ interface AnalysisData {
   verification: AnalysisVerification | null;
   // null bila jangkauan bukan 'observed'; sebabnya di `notes.station`
   station: AnalysisStation | null;
+  // null atau tidak ada pada payload yang dibuat sebelum variabel ini disimpan (23 Des 2026)
+  extra: AnalysisExtra | null;
   alert_log: AnalysisAlertLog;
   // kalimat siap tampil; null bila bloknya terisi dan tidak ada yang perlu dijelaskan
   notes: { verification: string | null; station: string | null };
@@ -649,13 +651,13 @@ interface AnalysisInventory {
   forecasts: Array<{
     source: string;
     lead: Lead;
-    // 'backfill' = arsip penyedia (hanya suhu dan hujan), 'live' = diambil sendiri tiap jam
+    // 'backfill' = arsip penyedia (tanpa kelembapan, angin rata-rata, dan awan), 'live' = diambil sendiri tiap jam
     origin: 'live' | 'backfill';
     rows: number;
     from: number;
     to: number;
-    // jumlah baris yang terisi per variabel
-    filled: Record<'t' | 'rh' | 'precip' | 'ws' | 'wd' | 'tcc' | 'rain', number>;
+    // jumlah baris yang terisi per variabel; variabel tambahan tidak ada pada payload lama
+    filled: Record<'t' | 'rh' | 'precip' | 'ws' | 'wd' | 'tcc' | 'rain', number> & Record<ExtraVar, N>;
   }>;
   // null bila jangkauan bukan 'observed'
   observations: {
@@ -663,7 +665,7 @@ interface AnalysisInventory {
     rows: number;
     from: number;
     to: number;
-    filled: Record<'t' | 'rh' | 'ws' | 'wd' | 'wx', number>;
+    filled: Record<'t' | 'rh' | 'ws' | 'wd' | 'wx', number> & Record<'qnh' | 'gust' | 'vis' | 'sky', N>;
   } | null;
 }
 
@@ -974,6 +976,53 @@ interface AnalysisStation {
   recent: { times: number[]; t: N[]; rh: N[]; dew: N[]; heat: N[]; ws: N[]; wd: N[]; wx: (string | null)[]; rain: Bit[] };
 }
 
+type ExtraVar = 'pmsl' | 'gust' | 'vis' | 'cape' | 'lcc' | 'mcc' | 'hcc';
+
+// Tekanan, hembusan, jarak pandang, CAPE, dan awan per lapisan. Tidak satu pun ikut gabungan, keyakinan, atau kesimpulan.
+// Satuan: pmsl hPa, gust km/jam (tertinggi selama jam itu), vis m, cape J/kg, lcc/mcc/hcc %.
+interface AnalysisExtra {
+  // batas atas jarak pandang METAR: nilai stasiun sebesar ini berarti "10 km atau lebih"
+  vis_cap_m: number;
+  // [model][jam] sejajar `hourly.times`; baris model yang tidak punya variabelnya seluruhnya null
+  hourly: Record<ExtraVar, Matrix> & {
+    // tanpa `cape`: nilainya tidak sebanding antarmodel
+    stats: Record<Exclude<ExtraVar, 'cape'>, HourlyStat>;
+  };
+  // [model][hari] sejajar `daily.dates`, sehari penuh
+  daily: Record<'pmsl_mean' | 'gust_max' | 'vis_min' | 'cape_max' | 'lcc_mean' | 'mcc_mean' | 'hcc_mean', Matrix>;
+  // null bila `station` null
+  station: {
+    // 24 kolom seperti `station.by_hour`; `vis_below` = laporan di bawah `vis_cap_m` dari `vis_n` laporan
+    by_hour: { qnh_mean: N[]; vis_n: number[]; vis_below: number[] };
+    // sejajar `station.days.dates`
+    days: { qnh_mean: N[]; vis_min: N[] };
+    // sejajar `station.recent.times`. `gust` null = tidak dilaporkan, bukan nol; `sky` = notasi METAR; `base_m` = dasar terendah
+    recent: { qnh: N[]; gust: N[]; vis: N[]; sky: (string | null)[]; base_m: N[] };
+  } | null;
+  // galat mentah model terhadap stasiun; null bila jangkauan bukan 'observed' atau belum ada pasangan
+  check: {
+    station: string;
+    elevation_m: N;
+    from: number;
+    to: number;
+    // bias dan MAE null selama harinya kurang dari ini
+    min_days: number;
+    rows: Array<{
+      var: 'pmsl' | 'vis';
+      lead: Lead;
+      id: string;
+      n_hours: number;
+      n_days: number;
+      // prakiraan − stasiun: hPa, atau m sesudah model dipotong pada `vis_cap_m`
+      bias: N;
+      mae: N;
+      // hanya 'vis': jam saat stasiun melaporkan di bawah batas, dan MAE bila selalu ditebak sebesar batas itu
+      n_below: N;
+      mae_cap: N;
+    }>;
+  } | null;
+}
+
 interface AnalysisAlertLog {
   // peringatan pertama yang tersimpan; null bila belum ada satu pun
   since: number | null;
@@ -1000,6 +1049,9 @@ interface AnalysisAlertLog {
 turunannya (`dew`, `heat`, `wind`, dan statistiknya) belum pernah diverifikasi dan harus ditandai "belum diverifikasi" di
 layar. Label keyakinan tetap eksperimental (`method.confidence.status`).
 
+Isi `extra` tidak pernah masuk gabungan, keyakinan, atau kesimpulan. Tekanan dan jarak pandang punya galat mentah di
+`extra.check` (lokasi 'observed' saja); hembusan, CAPE, dan awan per lapisan belum diverifikasi.
+
 **Bila kosong.**
 
 | Bagian | `null` atau kosong bila | Yang ditampilkan |
@@ -1010,6 +1062,10 @@ layar. Label keyakinan tetap eksperimental (`method.confidence.status`).
 | `hourly.t_corrected` | koreksi bias tidak dipakai (`bias_applied: false` atau tanpa verifikasi) | sebabnya |
 | `blocks_3h.climatology` | tanpa verifikasi | tidak digambar |
 | `station`, `inventory.observations` | jangkauan bukan 'observed'. Pengamatan stasiun jauh tidak dipinjamkan | `notes.station` |
+| `extra` | payload dibuat oleh versi sebelum 23 Des 2026 | keterangan bahwa datanya belum ada |
+| `extra.station`, `extra.check` | jangkauan bukan 'observed'; `check` juga bila belum ada pasangan jam | `notes.station` |
+| `extra.check.rows[].bias`, `mae`, `mae_cap` | harinya kurang dari `min_days` | "–" |
+| `extra.hourly.*[model]`, `extra.daily.*[model]` | model itu tidak menyediakan variabelnya | "–", sebut modelnya |
 | `daily`, `archive` | jam prakiraan hari itu kurang dari `method.min_hours_day` (`daily.t_min`/`t_max`: kurang dari 12) | "–" |
 | `daily.blend.confidence` | jangkauan 'none' | tidak ada label |
 | `daily.blend.precip`, `rain_prob`, `confidence` | kurang dari 2 model punya prakiraan lengkap hari itu | "–" |
@@ -1036,9 +1092,26 @@ menyebut nama stasiunnya di dekat angka. `notes.verification` terisi pada basis 
   bukti kuat. `p` = 0 ditampilkan "< 0,001".
 - `evaluation` memakai semua hari uji, sedangkan `leads[].scores` hanya jendela latih. Angkanya boleh berbeda.
 - `by_hour.rain_days` dan `by_month` adalah pola selama stasiun direkam (`from`–`to`), bukan normal iklim 30 tahun.
+- `extra` memakai satuan yang disimpan: tekanan hPa, hembusan km/jam (tertinggi selama jam yang berakhir pada `valid_at`),
+  jarak pandang m, CAPE J/kg, awan % (rendah sampai 3 km, menengah 3–8 km, tinggi di atas 8 km), dasar awan m
+  (kaki METAR × 0,3048, dari permukaan lapangan terbang).
+- Yang tidak disediakan: hembusan dan CAPE oleh ECMWF AIFS; jarak pandang oleh ICON, ARPEGE, dan ECMWF AIFS. Arsip
+  penyedia untuk 'd1' dan 'd2' hanya punya hembusan ICON, UKMO, ARPEGE, dan GFS, jarak pandang UKMO, serta CAPE UKMO,
+  ARPEGE, dan GFS; awan per lapisan tidak ada di arsip mana pun.
+- CAPE tidak punya `stats` dan tidak boleh dirata-ratakan antarmodel: penyedia tidak menjelaskan parsel udara yang dipakai
+  tiap model, dan nilainya bisa berbeda beberapa kali lipat pada jam yang sama. Tidak ada batas bahaya.
+- `extra.station.recent.gust` null berarti laporan tidak menyebut hembusan, **bukan** nol. Karena itu hembusan tidak
+  diverifikasi.
+- Jarak pandang METAR berhenti di `vis_cap_m`; nilai sebesar itu berarti "10 km atau lebih". `extra.check` memotong nilai
+  model di batas yang sama. `mae_cap` = MAE bila selalu ditebak 10 km: model baru berguna bila MAE-nya lebih kecil.
+- `extra.check` membandingkan prakiraan apa adanya dengan laporan pada jam bulat, tanpa parameter yang disetel dari data
+  itu. Tekanan stasiun adalah QNH: dibulatkan ke bawah ke 1 hPa (konvensi ICAO), sehingga bias sekitar +0,5 hPa bisa
+  berasal dari pembulatan. Beda QNH dan tekanan permukaan laut di stasiun ini kira-kira kurang dari 0,2 hPa
+  (`elevation_m` 2–27 m menurut daftar stasiun IEM).
+- BMKG mengirim kolom jarak pandang, tetapi kosong di semua entri saat diperiksa 23 Des 2026, jadi tidak disimpan.
 - Jumlah hujan (mm) stasiun tidak pernah dikirim: stasiun di wilayah ini tidak melaporkannya.
 
-**Ukuran.** ± 50–140 kB per lokasi (± 10–30 kB terkompresi). Deret yang tumbuh dibatasi 90 hari.
+**Ukuran.** ± 90–190 kB per lokasi (± 20–40 kB terkompresi). Deret yang tumbuh dibatasi 90 hari.
 
 **Kegagalan.** Pembuatannya terpisah: bila gagal, payload lain tetap terbit dan payload `analysis` yang lama tetap
 disajikan. Frontend membaca umurnya dari `generated_at`, dan harus siap menerima 404 atau 503 `not_ready`.

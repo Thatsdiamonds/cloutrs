@@ -2,6 +2,7 @@
 import json
 import math
 from datetime import UTC, date, datetime, timedelta
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -9,7 +10,7 @@ from clout import analysis, backtest, blending
 from clout import blendmath as bm
 from clout.config import WIB
 from clout.dataset import Grid
-from clout.derived import dew_point, heat_index, in_ring, is_thunder, mean_wind, wind_rose
+from clout.derived import dew_point, heat_index, in_ring, is_thunder, mean_wind, sky_base_m, wind_rose
 from clout.sources.bmkg_alerts import Header, read_certainty, read_header
 
 NAN = float("nan")
@@ -210,6 +211,94 @@ def test_station_patterns_follow_local_midnight():
     assert recent["rain"][-2:] == [0, None] and recent["t"][-1] is None and recent["wd"][-2] is None and recent["wx"][-2] == "VCTS"
     json.dumps(out, allow_nan=False)
     assert analysis.station_data([], "WAHS", "Ahmad Yani", now) is None
+
+
+# --------------------------------------------------------------------------- variabel tambahan
+
+@pytest.mark.parametrize(("sky", "base"), [("FEW018", 548.64), ("BKN080 SCT020", 609.6), ("SCT/// BKN015", 457.2), ("VV002", 60.96),
+                                           ("FEW///", None), ("NSC", None), ("NCD", None), ("CAVOK", None), ("", None), (None, None)])
+def test_lowest_cloud_base_in_metres(sky, base):
+    assert sky_base_m(sky) == (None if base is None else pytest.approx(base))
+
+
+def _values(shape: tuple[int, int, int]) -> dict[str, np.ndarray]:
+    return {name: np.full(shape, NAN) for name in analysis.EXTRA_VARS}
+
+
+def test_extra_hourly_keeps_missing_models_empty_and_never_pools_cape():
+    x = _values((3, 1, 24))
+    x["pmsl"][:, 0, 0], x["cape"][:2, 0, 0], x["vis"][1, 0, 0], x["lcc"][0, 0, 0] = [1008.04, 1010.0, 1020.0], [0.0, 1599.6], 24140.0, 45.0
+    out = analysis.extra_hourly(x, np.array([0, 1]), np.array([True, True, False]))
+    assert out["pmsl"] == [[1008.0, None], [1010.0, None], [1020.0, None]] and out["cape"] == [[0, None], [1600, None], [None, None]]
+    assert out["vis"] == [[None, None], [24140, None], [None, None]] and out["gust"] == [[None, None]] * 3
+    assert "cape" not in out["stats"] and set(out["stats"]) == {"pmsl", "gust", "vis", "lcc", "mcc", "hcc"}
+    assert (out["stats"]["pmsl"]["n"], out["stats"]["pmsl"]["max"], out["stats"]["pmsl"]["mean"]) == ([2, 0], [1010.0, None], [1009.0, None])
+    assert out["stats"]["vis"]["min"] == [None, None] and out["stats"]["vis"]["mean"][0] == 24140, "satu model tidak punya rentang"
+    json.dumps(out, allow_nan=False)
+
+
+def test_extra_daily_needs_a_whole_day():
+    x = _values((1, 2, 24))
+    x["gust"][0, 0], x["gust"][0, 1, :21] = np.arange(24.0), 9.0
+    x["vis"][0, 0], x["cape"][0, 0], x["pmsl"][0, 0] = 5000.0, 10.0, 1009.0
+    x["vis"][0, 0, 5], x["cape"][0, 0, 5] = 200.0, 900.0
+    out = analysis.extra_daily(x, slice(0, 2))
+    assert out == {"pmsl_mean": [[1009.0, None]], "gust_max": [[23.0, None]], "vis_min": [[200, None]], "cape_max": [[900, None]],
+                   "lcc_mean": [[None, None]], "mcc_mean": [[None, None]], "hcc_mean": [[None, None]]}
+
+
+def test_extra_station_uses_the_same_reports_and_axes():
+    rows = [(*_report(20, h), 1008.0 + h % 2, None, 10000.0 if h else 400.0, "FEW018") for h in range(24)]
+    rows += [(*_report(22, 0), None, 37.04, None, None), (*_report(22, 0, 30), 1011.0, None, 5000.0, "NSC")]
+    now = datetime(2026, 12, 22, 1, 0, tzinfo=WIB)
+    station = analysis.station_data(rows, "WARR", "Juanda", now)
+    out = analysis.extra_station(rows, station)
+    assert out["by_hour"]["qnh_mean"][:2] == [1009.5, 1009.0], "(1008 + 1011) / 2; laporan tanpa tekanan tidak ikut"
+    assert out["by_hour"]["vis_n"][:2] == [2, 1] and out["by_hour"]["vis_below"][:2] == [2, 0]
+    assert out["days"] == {"qnh_mean": [1008.5, None, None], "vis_min": [400, None, None]}
+    recent = out["recent"]
+    assert {len(v) for v in recent.values()} == {len(station["recent"]["times"])}
+    assert recent["qnh"][-2:] == [None, 1011] and recent["gust"][-2:] == [37.0, None] and recent["vis"][-2:] == [None, 5000]
+    assert recent["sky"][-3:] == ["FEW018", None, "NSC"] and recent["base_m"][-3:] == [549, None, None]
+    json.dumps(out, allow_nan=False)
+
+
+def test_extra_check_against_the_station():
+    at = [datetime(2026, 12, 1, 3, tzinfo=UTC) + timedelta(days=i) for i in range(14)]
+    ts = [t.timestamp() for t in at]
+    pairs = [("a", 1, ts, [1007.0, 1010.0] * 7, [1008.0] * 14, [30000.0] * 14, [3000.0] + [10000.0] * 13),
+             ("b", 1, ts, [1000.0] * 13 + [None], [1008.0] * 14, [None] * 14, [10000.0] * 14)]
+    out = analysis.extra_check(pairs, ["a", "b"], "WARR", 2.0)
+    assert (out["station"], out["elevation_m"], out["min_days"], out["from"]) == ("WARR", 2.0, 14, int(at[0].timestamp()))
+    assert out["rows"] == [
+        # 7 × (+2) dan 7 × (−1) → bias 0,5; galat mutlak rata-rata 1,5
+        {"var": "pmsl", "lead": "d1", "id": "a", "n_hours": 14, "n_days": 14, "bias": 0.5, "mae": 1.5, "n_below": None, "mae_cap": None},
+        {"var": "pmsl", "lead": "d1", "id": "b", "n_hours": 13, "n_days": 13, "bias": None, "mae": None, "n_below": None, "mae_cap": None},
+        # 30 km dipotong ke 10 km: satu-satunya galat 7 km dalam 14 jam
+        {"var": "vis", "lead": "d1", "id": "a", "n_hours": 14, "n_days": 14, "bias": 500.0, "mae": 500.0, "n_below": 1, "mae_cap": 500.0},
+    ]
+    assert analysis.extra_check([], ["a"], "WARR", None) is None
+
+
+def test_extra_values_sit_on_the_same_slot_as_the_forecast_grid():
+    days = [date(2026, 12, 23), date(2026, 12, 24)]
+    midnight = datetime(2026, 12, 23, tzinfo=WIB)
+    rows = [(7, midnight + timedelta(hours=1), 1009.0, None, None, None, None, None, None), (7, midnight + timedelta(hours=48), None, 20.0, 1.0, 2.0, 3, 4, 5)]
+    cur = SimpleNamespace(execute=lambda *_: None, fetchall=lambda: rows)
+
+    class Conn:
+        def cursor(self):
+            return self
+
+        def __enter__(self):
+            return cur
+
+        def __exit__(self, *_):
+            return None
+
+    out = analysis.load_extra(Conn(), 1, {"a": 7}, days)
+    assert out["pmsl"][0, 0, 0] == 1009.0 and out["gust"][0, 1, 23] == 20.0 and [out[v][0, 1, 23] for v in ("lcc", "mcc", "hcc")] == [3, 4, 5]
+    assert np.isfinite(out["pmsl"]).sum() == 1
 
 
 # --------------------------------------------------------------------------- peringatan dini

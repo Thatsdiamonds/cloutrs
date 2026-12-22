@@ -18,22 +18,24 @@ import numpy as np
 from clout import backtest, blending, freshness, stats
 from clout import blendmath as bm
 from clout.blending import Params
-from clout.config import MAX_LEAD_H, RAIN_3H_MM, RAIN_DAILY_MM, WIB, Location, Settings
+from clout.config import MAX_LEAD_H, RAIN_3H_MM, RAIN_DAILY_MM, UTC_OFFSET_S, WIB, Location, Settings
 from clout.coverage import NONE, OBSERVED, Plan
 from clout.dataset import (
     MIN_HOURS_PER_DAY,
     MIN_REPORTS_PER_BLOCK,
     MIN_REPORTS_PER_DAY,
     Grid,
+    day_start,
     day_sums,
     events,
     load_forecast,
     local_days,
     observed_rain,
 )
-from clout.derived import dew_point, heat_index, in_ring, is_thunder, mean_wind, wind_rose
+from clout.derived import dew_point, heat_index, in_ring, is_thunder, mean_wind, sky_base_m, wind_rose
 from clout.publish import bits, ints, lst, val
 from clout.sources import bmkg_alerts
+from clout.sources.metar import VIS_CAP_M
 
 if TYPE_CHECKING:
     from clout.pipeline import Live, Verif
@@ -50,8 +52,11 @@ ALERT_LOG_DAYS = 30
 # Prakiraan yang terbit sebelum ini masih menghitung guntur tanpa hujan sebagai hujan, jadi peluangnya tidak sebanding.
 RAIN_DEFINITION_SINCE = datetime(2026, 12, 23, tzinfo=UTC)
 
-FORECAST_COLUMNS = ("t", "rh", "precip", "ws", "wd", "tcc", "rain")
-STATION_COLUMNS = ("t", "rh", "ws", "wd", "wx")
+EXTRA_VARS = ("pmsl", "gust", "vis", "cape", "lcc", "mcc", "hcc")
+COMPARABLE_VARS = tuple(v for v in EXTRA_VARS if v != "cape")      # CAPE tidak pernah diringkas antarmodel: rumusnya berbeda-beda
+CHECK_VARS = ("pmsl", "vis")                                       # yang juga dilaporkan stasiun secara rutin
+FORECAST_COLUMNS = ("t", "rh", "precip", "ws", "wd", "tcc", "rain", *EXTRA_VARS)
+STATION_COLUMNS = ("t", "rh", "ws", "wd", "wx", "qnh", "gust", "vis", "sky")
 BASELINES = ("blend", "ens_mean", "climatology")
 VERDICT_CODE = {stats.BETTER: "better", stats.WORSE: "worse", stats.UNPROVEN: "unproven", stats.TOO_FEW: "too_few"}
 
@@ -60,6 +65,10 @@ VERDICT_CODE = {stats.BETTER: "better", stats.WORSE: "worse", stats.UNPROVEN: "u
 
 def _mat(rows, digits: int = 1) -> list[list]:
     return [lst(row, digits) for row in rows]
+
+
+def _whole(row) -> list[int | None]:
+    return [round(float(x)) if np.isfinite(x) else None for x in np.ravel(row)]
 
 
 def _ts(when: datetime | None) -> int | None:
@@ -132,10 +141,15 @@ def model_stats(x: np.ndarray, digits: int) -> dict:
             "mean": lst(bm.nanmean(x, axis=0), digits), "sd": spread(np.nanstd, 2)}
 
 
+def _shown_hours(live: Live) -> np.ndarray:
+    """Indeks jam pada kisi live yang ikut deret per jam: 24 jam lalu sampai 72 jam ke depan."""
+    times = live.grid.times.ravel()
+    return np.flatnonzero((times >= live.hour_ts - PAST_H * 3600) & (times <= live.hour_ts + MAX_LEAD_H * 3600))
+
+
 def hourly_data(live: Live, used: Grid, p1: Params, p2: Params, corrected: bool) -> dict:
     """`used` = kisi tanpa model yang dikeluarkan; matriks per model memakai kisi lengkap seperti payload `compare`."""
-    shown, times = live.grid, live.grid.times.ravel()
-    sel = np.flatnonzero((times >= live.hour_ts - PAST_H * 3600) & (times <= live.hour_ts + MAX_LEAD_H * 3600))
+    shown, times, sel = live.grid, live.grid.times.ravel(), _shown_hours(live)
     axis, m = times[sel], len(shown.models)
 
     def cut(a: np.ndarray) -> np.ndarray:
@@ -475,12 +489,12 @@ def verification_block(verif: dict[int, Verif], evaluations: dict[int, backtest.
 
 def load_station(conn, icao: str) -> list[tuple]:
     with conn.cursor() as cur:
-        cur.execute("SELECT observed_at, t, rh, ws, wd, rain, raw_wx FROM observations WHERE station = %s ORDER BY observed_at", (icao,))
+        cur.execute("SELECT observed_at, t, rh, ws, wd, rain, raw_wx, qnh, gust, vis, sky FROM observations WHERE station = %s ORDER BY observed_at", (icao,))
         return cur.fetchall()
 
 
 def station_data(rows: list[tuple], icao: str, name: str, now: datetime) -> dict | None:
-    """Pola harian dari laporan stasiun: baris (waktu, t, rh, ws, wd, rain, raw_wx) urut waktu."""
+    """Pola harian dari laporan stasiun: baris (waktu, t, rh, ws, wd, rain, raw_wx, …) urut waktu."""
     if not rows:
         return None
     local = [r[0].astimezone(WIB) for r in rows]
@@ -543,6 +557,119 @@ def station_data(rows: list[tuple], icao: str, name: str, now: datetime) -> dict
             "heat": lst(heat_index(t, rh)[recent]), "ws": lst(ws[recent]), "wd": lst(wd[recent], 0),
             "wx": [rows[i][6] or None for i in recent], "rain": [rain[i] for i in recent],
         },
+    }
+
+
+# --------------------------------------------------------------------------- variabel tambahan
+
+def load_extra(conn, lid: int, model_ids: dict[str, int], days: list[date]) -> dict[str, np.ndarray]:
+    """Variabel tambahan tiap model, (M, D, 24): baris yang sama dengan yang dipakai kisi live `dataset.load_forecast`."""
+    out = {v: np.full((len(model_ids), len(days), 24), np.nan) for v in EXTRA_VARS}
+    first, index = day_start(days[0]), {sid: i for i, sid in enumerate(model_ids.values())}
+    with conn.cursor() as cur:
+        cur.execute(
+            f"SELECT DISTINCT ON (source_id, valid_at) source_id, valid_at, {', '.join(EXTRA_VARS)} FROM forecast_values "
+            "WHERE location_id = %s AND source_id = ANY(%s) AND valid_at > %s AND valid_at <= %s AND lead_h < %s "
+            "ORDER BY source_id, valid_at, lead_bucket",
+            (lid, list(index), first, first + timedelta(days=len(days)), MAX_LEAD_H))
+        for sid, valid_at, *values in cur.fetchall():
+            d, k = divmod(int((valid_at - first).total_seconds()) // 3600 - 1, 24)
+            for name, x in zip(EXTRA_VARS, values, strict=True):
+                if x is not None:
+                    out[name][index[sid], d, k] = x
+    return out
+
+
+def extra_hourly(values: dict[str, np.ndarray], sel: np.ndarray, in_use: np.ndarray) -> dict:
+    """`sel` = indeks jam `hourly.times`; `in_use` = model yang tidak dikeluarkan karena terlalu lama."""
+    cut = {name: x.reshape(len(x), -1)[:, sel] for name, x in values.items()}
+    digits = {"pmsl": 1, "gust": 1}
+    return {**{name: _mat(x) if name in digits else [_whole(row) for row in x] for name, x in cut.items()},
+            "stats": {name: model_stats(np.where(in_use[:, None], cut[name], np.nan), digits.get(name, 0)) for name in COMPARABLE_VARS}}
+
+
+def extra_daily(values: dict[str, np.ndarray], days: slice) -> dict:
+    """Ringkasan sehari penuh; syarat jamnya sama dengan `daily`."""
+    def per(name: str, reduce: Callable) -> np.ndarray:
+        return per_day(values[name][:, days], reduce)
+
+    return {"pmsl_mean": _mat(per("pmsl", np.nanmean)), "gust_max": _mat(per("gust", np.nanmax)),
+            **{f"{name}_{kind}": [_whole(row) for row in per(name, reduce)] for name, kind, reduce in (
+                ("vis", "min", np.nanmin), ("cape", "max", np.nanmax), ("lcc", "mean", np.nanmean), ("mcc", "mean", np.nanmean),
+                ("hcc", "mean", np.nanmean))}}
+
+
+def extra_station(rows: list[tuple], station: dict) -> dict:
+    """Tekanan, hembusan, jarak pandang, dan awan dari laporan yang sama dengan `station_data` (hasilnya = `station`)."""
+    local = [r[0].astimezone(WIB) for r in rows]
+    qnh, gust, vis = np.array([[np.nan if x is None else x for x in r[7:10]] for r in rows], dtype=float).T
+    hour, day = np.array([x.hour for x in local]), np.array([x.date().isoformat() for x in local])
+    enough = [n >= MIN_REPORTS_PER_DAY for n in station["days"]["n_reports"]]
+    hours, days = [hour == h for h in range(24)], [(day == d) & ok for d, ok in zip(station["days"]["dates"], enough)]
+
+    def each(reduce: Callable, values: np.ndarray, members: list[np.ndarray]) -> np.ndarray:
+        kept = [values[m & np.isfinite(values)] for m in members]
+        return np.array([reduce(x) if x.size else np.nan for x in kept])
+
+    recent = rows[len(rows) - len(station["recent"]["times"]):]
+    start = len(rows) - len(recent)
+    return {
+        "by_hour": {"qnh_mean": lst(each(np.mean, qnh, hours)), "vis_n": [int(np.isfinite(vis[m]).sum()) for m in hours],
+                    "vis_below": [int((vis[m] < VIS_CAP_M).sum()) for m in hours]},
+        "days": {"qnh_mean": lst(each(np.mean, qnh, days)), "vis_min": _whole(each(np.min, vis, days))},
+        "recent": {"qnh": _whole(qnh[start:]), "gust": lst(gust[start:]), "vis": _whole(vis[start:]), "sky": [r[10] for r in recent],
+                   "base_m": _whole([np.nan if (base := sky_base_m(r[10])) is None else base for r in recent])},
+    }
+
+
+def load_pairs(conn, lid: int, icao: str, model_ids: dict[str, int]) -> list[tuple]:
+    """Prakiraan dan laporan stasiun pada jam bulat yang sama: per model × lead satu baris (model, lead, lalu lima deret
+    sejajar: waktu epoch, pmsl, qnh, jarak pandang model, jarak pandang stasiun)."""
+    code = {sid: c for c, sid in model_ids.items()}
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT v.source_id, v.lead_bucket, array_agg(extract(epoch FROM v.valid_at)::float8), array_agg(v.pmsl), array_agg(o.qnh), "
+            "array_agg(v.vis), array_agg(o.vis) FROM forecast_values v JOIN observations o ON o.observed_at = v.valid_at AND o.station = %s "
+            "WHERE v.location_id = %s AND v.source_id = ANY(%s) AND v.lead_bucket <= 2 "
+            "AND ((v.pmsl IS NOT NULL AND o.qnh IS NOT NULL) OR (v.vis IS NOT NULL AND o.vis IS NOT NULL)) GROUP BY 1, 2",
+            (icao, lid, list(code)))
+        return [(code[sid], *rest) for sid, *rest in cur.fetchall()]
+
+
+def extra_check(pairs: list[tuple], model_ids: Sequence[str], icao: str, elevation_m: float | None) -> dict | None:
+    """Galat mentah tekanan dan jarak pandang tiap model terhadap stasiun. Tidak ada parameter yang disetel dari data ini.
+
+    Jarak pandang model dipotong pada batas METAR (10 km) sebelum dibandingkan; `mae_cap` = galat bila selalu ditebak
+    10 km. Angka galat dikosongkan selama harinya kurang dari `min_days`.
+    """
+    if not pairs:
+        return None
+    series = {(code, lead): np.array(columns, dtype=float) for code, lead, *columns in pairs}      # None → NaN
+    rows = []
+    for name, column in zip(CHECK_VARS, (1, 3), strict=True):
+        capped, digits = name == "vis", 0 if name == "vis" else 2
+        for lead, code in ((lead, code) for lead in range(len(LEADS)) for code in model_ids if (code, lead) in series):
+            at, forecast, seen = series[code, lead][[0, column, column + 1]]
+            both = np.isfinite(forecast) & np.isfinite(seen)
+            if not both.any():
+                continue
+            forecast, seen = np.minimum(forecast[both], VIS_CAP_M) if capped else forecast[both], seen[both]
+            n_days = np.unique((at[both] + UTC_OFFSET_S) // 86400).size
+            sound = n_days >= stats.MIN_DAYS
+            rows.append({
+                "var": name, "lead": LEADS[lead], "id": code, "n_hours": int(both.sum()), "n_days": int(n_days),
+                "bias": val((forecast - seen).mean(), digits) if sound else None, "mae": val(np.abs(forecast - seen).mean(), digits) if sound else None,
+                "n_below": int((seen < VIS_CAP_M).sum()) if capped else None,
+                "mae_cap": val((VIS_CAP_M - seen).mean(), digits) if capped and sound else None,
+            })
+    return {"station": icao, "elevation_m": elevation_m, "from": int(min(x[0].min() for x in series.values())),
+            "to": int(max(x[0].max() for x in series.values())), "min_days": stats.MIN_DAYS, "rows": rows}
+
+
+def extra_data(values: dict[str, np.ndarray], live: Live, n_days: int, in_use: np.ndarray, station: dict | None, check: dict | None) -> dict:
+    return {
+        "vis_cap_m": VIS_CAP_M, "hourly": extra_hourly(values, _shown_hours(live), in_use),
+        "daily": extra_daily(values, slice(live.today_index, live.today_index + n_days)), "station": station, "check": check,
     }
 
 
@@ -621,7 +748,7 @@ def load_shared(conn, plans: dict[str, Plan], verifs: dict[str, dict[int, Verif]
                 "source": code, "lead": LEADS[bucket], "origin": "backfill" if backfill else "live", "rows": int(n),
                 "from": _ts(first), "to": _ts(last), "filled": _filled(FORECAST_COLUMNS, counts)})
         cur.execute("SELECT station, count(*), min(observed_at), max(observed_at), count(t), count(rh), count(ws), count(wd), "
-                    "count(nullif(raw_wx, '')) FROM observations GROUP BY station")
+                    "count(nullif(raw_wx, '')), count(qnh), count(gust), count(vis), count(sky) FROM observations GROUP BY station")
         observations = {icao: {"station": icao, "rows": int(n), "from": _ts(first), "to": _ts(last), "filled": _filled(STATION_COLUMNS, counts)}
                         for icao, n, first, last, *counts in cur.fetchall()}
         cur.execute("SELECT source_key, consecutive_failures FROM source_status")
@@ -689,17 +816,24 @@ def analysis_data(conn, settings: Settings, r: Ready, shared: Shared, model_ids:
     if r.basis != "none" and r.verif:
         climatology = bm.block_climatology(r.verif[1].truth.O3[r.verif[1].window])
     hourly = hourly_data(r.live, r.used, p1, p2, corrected)
+    daily = daily_data(r.live, r.used, rated=r.plan.coverage != NONE)
+    reports = load_station(conn, r.plan.station) if observed else []
+    station = station_data(reports, r.plan.nearest.icao, r.plan.nearest.name, now) if observed else None
+    check = extra_check(load_pairs(conn, r.lid, r.plan.station, model_ids), list(model_ids), r.plan.nearest.icao,
+                        r.plan.nearest.elevation_m) if observed else None
+    extra = extra_data(load_extra(conn, r.lid, model_ids, r.live.grid.days), r.live, len(daily["dates"]),
+                       np.array([code not in shared.dropped for code in model_ids]), extra_station(reports, station) if station else None, check)
     return {
         "location_id": r.loc.code, "model_ids": list(model_ids), "method": method_data(),
         "sources": sources_data(settings, r.loc, p1, shared.failures), "runs": load_runs(conn, r.lid),
         "inventory": {"forecasts": shared.inventory.get(r.lid, []),
                       "observations": shared.observations.get(r.plan.station) if observed else None},
         "hourly": hourly, "blocks_3h": blocks_data(r.live, r.used, p1, p2, climatology),
-        "daily": daily_data(r.live, r.used, rated=r.plan.coverage != NONE),
+        "daily": daily,
         "archive": archive_data(load_archive(conn, r.lid, model_ids, r.own, now), today),
         "published": published_data(*load_published(conn, r.lid, hourly["times"], today), hourly["times"]),
         "verification": verification_data(r, settings, shared, corrected),
-        "station": station_data(load_station(conn, r.plan.station), r.plan.nearest.icao, r.plan.nearest.name, now) if observed else None,
+        "station": station, "extra": extra,
         "alert_log": alert_log_data(shared.alerts_since, shared.alerts, r.loc.lat, r.loc.lon, now),
         "notes": r.notes,
     }

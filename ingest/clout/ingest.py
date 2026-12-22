@@ -165,8 +165,12 @@ def run_ingest(conn: psycopg.Connection, settings: Settings, now: datetime | Non
 
 
 def run_backfill(conn: psycopg.Connection, settings: Settings, days: int = 75, now: datetime | None = None,
-                 only: set[str] | None = None) -> dict:
-    """Isi prakiraan lampau (Previous Runs API) dan observasi METAR supaya verifikasi langsung punya data."""
+                 only: set[str] | None = None, extra_only: bool = False) -> dict:
+    """Isi prakiraan lampau (Previous Runs API) dan observasi METAR supaya verifikasi langsung punya data.
+
+    `extra_only` hanya melengkapi kolom tambahan yang masih kosong pada baris yang sudah ada (tekanan, hembusan, jarak
+    pandang, CAPE; di stasiun juga awan), tanpa menambah baris atau mengganti nilai.
+    """
     now = now or datetime.now(UTC)
     ids = load_ids(conn)
     today = now.date()
@@ -176,8 +180,8 @@ def run_backfill(conn: psycopg.Connection, settings: Settings, days: int = 75, n
         targets = [loc for loc in settings.locations if not only or loc.code in only]
         for loc in targets:
             try:
-                series = openmeteo.fetch_previous_runs(fetcher, loc, list(settings.models), start, today, settings.data_dir, now)
-                out["forecast_rows"] += store.save_backfill(conn, ids, series)
+                series = openmeteo.fetch_previous_runs(fetcher, loc, list(settings.models), start, today, settings.data_dir, now, extra_only)
+                out["forecast_rows"] += (store.fill_backfill if extra_only else store.save_backfill)(conn, ids, series)
                 conn.commit()
                 log.info("backfill prakiraan %s: %d deret", loc.code, len(series))
             except Exception as exc:  # noqa: BLE001
@@ -189,7 +193,7 @@ def run_backfill(conn: psycopg.Connection, settings: Settings, days: int = 75, n
         for icao in sorted({plans[loc.code].station for loc in targets if plans[loc.code].station}):
             try:
                 obs = metar.fetch(fetcher, [icao], start - timedelta(days=1), today, settings.data_dir, now)
-                out["obs_rows"] += store.save_obs(conn, known, obs)
+                out["obs_rows"] += (store.fill_obs if extra_only else store.save_obs)(conn, known, obs)
                 conn.commit()
                 log.info("backfill METAR %s: %d laporan", icao, len(obs))
             except Exception as exc:  # noqa: BLE001

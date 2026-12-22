@@ -20,6 +20,7 @@ url_template = "https://www.bmkg.go.id/publik/cuaca/{adm4}"
 min_interval_s = 1.2                      # batas BMKG: 60 permintaan/menit/IP
 
 # --- Stasiun observasi --------------------------------------------------------
+# elevation_m : ketinggian menurut daftar stasiun IEM (jaringan ID__ASOS, 23 Des 2026), dibulatkan ke meter
 # short  : nama pendek untuk label deret (bawaan: bagian pertama name)
 # active : false bila stasiun berhenti melapor; stasiun nonaktif tidak dihitung untuk jangkauan observasi
 
@@ -28,12 +29,14 @@ icao = "WARR"
 name = "Juanda, Surabaya"
 lat = -7.3798
 lon = 112.7869
+elevation_m = 2
 
 [[stations]]
 icao = "WAHS"
 name = "Ahmad Yani, Semarang"
 lat = -6.9708
 lon = 110.3739
+elevation_m = 3
 
 [[stations]]
 icao = "WAHI"
@@ -41,12 +44,14 @@ name = "Yogyakarta International (YIA), Kulon Progo"
 short = "YIA"
 lat = -7.9040
 lon = 110.0600
+elevation_m = 10
 
 [[stations]]
 icao = "WADY"
 name = "Banyuwangi"
 lat = -8.3105
 lon = 114.3400
+elevation_m = 27
 
 # --- Lokasi -----------------------------------------------------------------
 # station      : stasiun METAR pembanding. Lokasi hanya dianggap teramati bila stasiun aktif terdekatnya

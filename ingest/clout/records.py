@@ -1,6 +1,8 @@
 """Bentuk kanonik: semua sumber dinormalisasi ke rekaman ini sebelum disimpan.
 
 Satuan: t degC, rh %, precip mm (akumulasi jam yang berakhir di valid_at), ws km/jam, wd derajat, tcc %.
+Tambahan, kosong bila sumbernya tidak punya: pmsl dan qnh hPa, gust km/jam (tertinggi selama jam yang berakhir di
+valid_at), vis m, cape J/kg, awan rendah/menengah/tinggi (lcc, mcc, hcc) %, sky = lapisan awan dalam notasi METAR.
 Waktu selalu timezone-aware UTC.
 """
 from __future__ import annotations
@@ -21,6 +23,13 @@ class FcPoint:
     tcc: float | None = None
     rain: int | None = None      # kategori hujan 0/1, hanya untuk sumber kategori (BMKG)
     wx: str | None = None
+    pmsl: float | None = None
+    gust: float | None = None
+    vis: float | None = None
+    cape: float | None = None
+    lcc: float | None = None
+    mcc: float | None = None
+    hcc: float | None = None
 
 
 @dataclass(slots=True)
@@ -55,6 +64,10 @@ class Obs:
     precip: float | None = None
     rain: int | None = None
     raw_wx: str | None = None
+    qnh: float | None = None
+    gust: float | None = None    # kosong = stasiun tidak menulis hembusan, bukan nol
+    vis: float | None = None     # 10000 = "10 km atau lebih"
+    sky: str | None = None
 
 
 def num(value) -> float | None:

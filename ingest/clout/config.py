@@ -37,6 +37,7 @@ class Station:
     name: str
     lat: float
     lon: float
+    elevation_m: float | None = None    # hanya untuk keterangan perbandingan tekanan
     short: str | None = None    # nama pendek untuk label deret; bawaan = bagian pertama `name`
     active: bool = True         # false = stasiun tidak lagi melapor; tidak dihitung untuk jangkauan observasi
 

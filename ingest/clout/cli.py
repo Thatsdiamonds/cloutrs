@@ -67,7 +67,8 @@ def cmd_backfill(args) -> int:
 
     cfg = settings()
     with connect(cfg) as conn:
-        result = run_backfill(conn, cfg, days=args.days, only=set(args.only.split(",")) if args.only else None)
+        result = run_backfill(conn, cfg, days=args.days, only=set(args.only.split(",")) if args.only else None,
+                              extra_only=args.extra_only)
     print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
     return 1 if result["errors"] else 0
 
@@ -153,6 +154,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("backfill", help="isi prakiraan lampau + METAR")
     p.add_argument("--days", type=int, default=75)
     p.add_argument("--only", help="kode lokasi dipisah koma; kosong = semua")
+    p.add_argument("--extra-only", action="store_true",
+                   help="hanya lengkapi kolom tambahan yang masih kosong pada baris yang sudah ada")
     p.set_defaults(fn=cmd_backfill)
     sub.add_parser("build", help="verifikasi → blend → payload dari data yang ada").set_defaults(fn=cmd_build)
     p = sub.add_parser("run", help="ingest + build; --loop untuk tiap jam")

@@ -10,6 +10,7 @@ import numpy as np
 from clout import blendmath as bm
 
 KMH_PER_KNOT = 1.852
+M_PER_FOOT = 0.3048
 # Batas bawah skala Beaufort 1–6 dalam km/jam, diletakkan di antara dua angka knot bulat karena METAR memakai knot bulat.
 WIND_EDGES_KMH = tuple(round(knots * KMH_PER_KNOT, 1) for knots in (0.5, 3.5, 6.5, 10.5, 16.5, 21.5))
 # METAR melaporkan arah per 10°: sektor 30° selalu memuat tiga arah, sektor 22,5° tidak.
@@ -61,6 +62,12 @@ def wind_rose(ws: np.ndarray, wd: np.ndarray, start: int, end: int) -> dict:
     np.add.at(counts, (speed_class, sector), 1)
     return {"from": start, "to": end, "sectors": list(range(0, 360, SECTOR_DEG)), "edges_kmh": list(WIND_EDGES_KMH),
             "counts": counts.tolist(), "calm": int(calm.sum()), "variable": int((known & ~calm & ~steady).sum()), "n": int(known.sum())}
+
+
+def sky_base_m(sky: str | None) -> float | None:
+    """Dasar lapisan awan terendah (m) dari notasi METAR 'FEW018 BKN080'; None bila tidak ada lapisan berdasar."""
+    bases = [int(layer[-3:]) * 100 * M_PER_FOOT for layer in (sky or "").split() if layer[-3:].isdigit()]
+    return min(bases) if bases else None
 
 
 def is_thunder(wxcodes: str | None) -> int:

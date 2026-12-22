@@ -7,9 +7,23 @@ from datetime import datetime
 import psycopg
 
 from clout.db import Ids
-from clout.records import BackfillSeries, FcRun, Obs
+from clout.records import BackfillSeries, FcPoint, FcRun, Obs
 
-_FV_COLS = "source_id, location_id, valid_at, lead_bucket, lead_h, run_id, t, rh, precip, ws, wd, tcc, rain, wx"
+_FV_FIELDS = ("t", "rh", "precip", "ws", "wd", "tcc", "rain", "wx", "pmsl", "gust", "vis", "cape", "lcc", "mcc", "hcc")
+_FV_COLS = "source_id, location_id, valid_at, lead_bucket, lead_h, run_id, " + ", ".join(_FV_FIELDS)
+_WHOLE = {"lcc", "mcc", "hcc"}                      # kolom smallint
+_OBS_FIELDS = ("t", "rh", "ws", "wd", "precip", "rain", "raw_wx", "qnh", "gust", "vis", "sky")
+# Kolom yang diisi belakangan untuk baris yang sudah ada; yang sudah terisi tidak pernah diganti.
+_FILL_FORECAST = ("pmsl", "gust", "vis", "cape")
+_FILL_OBS = ("qnh", "gust", "vis", "sky")
+
+
+def _fv_values(p: FcPoint) -> tuple:
+    return tuple(round(v) if name in _WHOLE and (v := getattr(p, name)) is not None else getattr(p, name) for name in _FV_FIELDS)
+
+
+def _set(fields: tuple[str, ...]) -> str:
+    return ", ".join(f"{c} = EXCLUDED.{c}" for c in fields)
 
 
 def _stage(cur: psycopg.Cursor, rows: list[tuple]) -> None:
@@ -66,15 +80,13 @@ def save_run(conn: psycopg.Connection, ids: Ids, run: FcRun) -> str:
         rows = []
         for p in run.points:
             lead = int((p.valid_at - run.issued_at).total_seconds() // 3600)
-            rows.append((sid, lid, p.valid_at, lead // 24, lead, run_id, p.t, p.rh, p.precip, p.ws, p.wd, p.tcc, p.rain, p.wx))
+            rows.append((sid, lid, p.valid_at, lead // 24, lead, run_id, *_fv_values(p)))
         _stage(cur, rows)
         # Run lebih baru (lead lebih kecil) menimpa baris dalam bucket yang sama; baris backfill selalu ditimpa.
         cur.execute(
             f"INSERT INTO forecast_values ({_FV_COLS}) SELECT {_FV_COLS} FROM _fv "
             "ON CONFLICT (source_id, location_id, valid_at, lead_bucket) DO UPDATE SET "
-            "lead_h = EXCLUDED.lead_h, run_id = EXCLUDED.run_id, t = EXCLUDED.t, rh = EXCLUDED.rh, "
-            "precip = EXCLUDED.precip, ws = EXCLUDED.ws, wd = EXCLUDED.wd, tcc = EXCLUDED.tcc, "
-            "rain = EXCLUDED.rain, wx = EXCLUDED.wx "
+            f"lead_h = EXCLUDED.lead_h, run_id = EXCLUDED.run_id, {_set(_FV_FIELDS)} "
             "WHERE forecast_values.run_id IS NULL OR EXCLUDED.lead_h <= forecast_values.lead_h"
         )
     return "saved"
@@ -84,14 +96,14 @@ def save_run(conn: psycopg.Connection, ids: Ids, run: FcRun) -> str:
 _BACKFILL_LEAD = {0: 6, 1: 30, 2: 54}
 
 
+def _backfill_rows(ids: Ids, series: list[BackfillSeries]) -> list[tuple]:
+    return [(ids.source[s.source], ids.location[s.location], p.valid_at, s.lead_bucket, _BACKFILL_LEAD[s.lead_bucket], None, *_fv_values(p))
+            for s in series for p in s.points]
+
+
 def save_backfill(conn: psycopg.Connection, ids: Ids, series: list[BackfillSeries]) -> int:
     """Simpan prakiraan lampau. Tidak pernah menimpa baris dari run live."""
-    rows = []
-    for s in series:
-        sid, lid = ids.source[s.source], ids.location[s.location]
-        lead = _BACKFILL_LEAD[s.lead_bucket]
-        for p in s.points:
-            rows.append((sid, lid, p.valid_at, s.lead_bucket, lead, None, p.t, None, p.precip, None, None, None, None, None))
+    rows = _backfill_rows(ids, series)
     if not rows:
         return 0
     with conn.cursor() as cur:
@@ -99,29 +111,56 @@ def save_backfill(conn: psycopg.Connection, ids: Ids, series: list[BackfillSerie
         cur.execute(
             f"INSERT INTO forecast_values ({_FV_COLS}) SELECT {_FV_COLS} FROM _fv "
             "ON CONFLICT (source_id, location_id, valid_at, lead_bucket) DO UPDATE SET "
-            "t = COALESCE(EXCLUDED.t, forecast_values.t), precip = COALESCE(EXCLUDED.precip, forecast_values.precip) "
-            "WHERE forecast_values.run_id IS NULL"
+            + ", ".join(f"{c} = COALESCE(EXCLUDED.{c}, forecast_values.{c})" for c in ("t", "precip", *_FILL_FORECAST))
+            + " WHERE forecast_values.run_id IS NULL"
         )
+    return len(rows)
+
+
+def _fill(cur: psycopg.Cursor, table: str, staged: str, keys: tuple[str, ...], fields: tuple[str, ...], only: str = "") -> int:
+    """Isi kolom yang masih kosong dari tabel sementara; mengembalikan jumlah baris yang berubah (0 bila diulang)."""
+    cur.execute(
+        f"UPDATE {table} v SET " + ", ".join(f"{c} = COALESCE(v.{c}, n.{c})" for c in fields)
+        + f" FROM {staged} n WHERE " + " AND ".join(f"v.{k} = n.{k}" for k in keys) + only
+        + " AND (" + " OR ".join(f"(v.{c} IS NULL AND n.{c} IS NOT NULL)" for c in fields) + ")")
+    return cur.rowcount
+
+
+def fill_backfill(conn: psycopg.Connection, ids: Ids, series: list[BackfillSeries]) -> int:
+    """Isi kolom tambahan pada baris arsip yang sudah ada. Baris dari run live tidak disentuh: arsipnya bisa run lain."""
+    rows = _backfill_rows(ids, series)
+    if not rows:
+        return 0
+    with conn.cursor() as cur:
+        _stage(cur, rows)
+        return _fill(cur, "forecast_values", "_fv", ("source_id", "location_id", "valid_at", "lead_bucket"), _FILL_FORECAST,
+                     " AND v.run_id IS NULL")
+
+
+def _stage_obs(cur: psycopg.Cursor, known_stations: set[str], obs: list[Obs]) -> int:
+    rows = [(o.station, o.observed_at, *(getattr(o, c) for c in _OBS_FIELDS)) for o in obs if o.station in known_stations]
+    cur.execute("CREATE TEMP TABLE IF NOT EXISTS _obs (LIKE observations INCLUDING DEFAULTS)")
+    cur.execute("TRUNCATE _obs")
+    with cur.copy(f"COPY _obs (station, observed_at, {', '.join(_OBS_FIELDS)}) FROM STDIN") as copy:
+        for row in rows:
+            copy.write_row(row)
     return len(rows)
 
 
 def save_obs(conn: psycopg.Connection, known_stations: set[str], obs: list[Obs]) -> int:
-    rows = [(o.station, o.observed_at, o.t, o.rh, o.ws, o.wd, o.precip, o.rain, o.raw_wx) for o in obs if o.station in known_stations]
-    if not rows:
-        return 0
+    cols = f"station, observed_at, {', '.join(_OBS_FIELDS)}"
     with conn.cursor() as cur:
-        cur.execute("CREATE TEMP TABLE IF NOT EXISTS _obs (LIKE observations INCLUDING DEFAULTS)")
-        cur.execute("TRUNCATE _obs")
-        with cur.copy("COPY _obs (station, observed_at, t, rh, ws, wd, precip, rain, raw_wx) FROM STDIN") as copy:
-            for row in rows:
-                copy.write_row(row)
-        cur.execute(
-            "INSERT INTO observations (station, observed_at, t, rh, ws, wd, precip, rain, raw_wx) "
-            "SELECT DISTINCT ON (station, observed_at) station, observed_at, t, rh, ws, wd, precip, rain, raw_wx FROM _obs "
-            "ON CONFLICT (station, observed_at) DO UPDATE SET t = EXCLUDED.t, rh = EXCLUDED.rh, ws = EXCLUDED.ws, "
-            "wd = EXCLUDED.wd, precip = EXCLUDED.precip, rain = EXCLUDED.rain, raw_wx = EXCLUDED.raw_wx"
-        )
-    return len(rows)
+        n = _stage_obs(cur, known_stations, obs)
+        if n:
+            cur.execute(f"INSERT INTO observations ({cols}) SELECT DISTINCT ON (station, observed_at) {cols} FROM _obs "
+                        f"ON CONFLICT (station, observed_at) DO UPDATE SET {_set(_OBS_FIELDS)}")
+    return n
+
+
+def fill_obs(conn: psycopg.Connection, known_stations: set[str], obs: list[Obs]) -> int:
+    """Isi kolom tambahan pada laporan yang sudah tersimpan; laporan yang belum ada tidak ditambahkan."""
+    with conn.cursor() as cur:
+        return _fill(cur, "observations", "_obs", ("station", "observed_at"), _FILL_OBS) if _stage_obs(cur, known_stations, obs) else 0
 
 
 def mark_status(conn: psycopg.Connection, key: str, label: str, role: str, at: datetime, error: str | None = None) -> None:
