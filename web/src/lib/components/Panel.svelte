@@ -196,6 +196,7 @@
 		color: var(--ink);
 	}
 	.body {
+		margin: 0; /* ekstensi peramban tertentu memberi margin pada kelas bernama umum ini */
 		min-width: 0;
 		transition: opacity var(--dur-2) var(--ease-out);
 	}

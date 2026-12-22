@@ -138,7 +138,9 @@ src/lib/components/ TopBar, SourceStatus, MapView, PickNote, TimeSlider, Panel, 
                     Attribution; kartu: Kesimpulan, AlertNote, NumberBasis, BlockStrip, DayRows, StationNow,
                     ConfidenceBadge; perbandingan: Timeline, LaneRow, LineChart, RainGrid, HeatStrip, WindStrip,
                     TimeMarks, SeriesSwatch, Scoreboard
-src/routes/         / (prakiraan), /riwayat
+                    analisis/: bagian-bagian halaman Analisis, dengan DataTable (tabel + CSV), SyncChart (kursor waktu
+                    bersama), dan XYChart (sumbu selain waktu); hanya diunduh oleh rute itu
+src/routes/         / (prakiraan), /analisis (seluruh data satu lokasi), /riwayat
 src/service-worker/ cangkang offline + cadangan cache untuk GET API
 tests/              uji lapisan data, kartu, istilah tampilan, logika peta, pintasan, pemutaran, sumbu, dan skor; real-api.test.ts untuk API asli
 ```

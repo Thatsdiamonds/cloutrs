@@ -17,7 +17,11 @@
 	];
 	const RANGES: RangeH[] = [24, 48, 72];
 
-	const onHistory = $derived(page.url.pathname.replace(/\/$/, '').endsWith('/riwayat'));
+	const path = $derived(page.url.pathname.replace(/\/$/, ''));
+	const onHistory = $derived(path.endsWith('/riwayat'));
+	const onAnalysis = $derived(path.endsWith('/analisis'));
+	/** pengatur rentang dan variabel hanya berlaku di halaman peta */
+	const onMap = $derived(!onHistory && !onAnalysis);
 	const list = $derived(app.locationList);
 	const query = $derived(mergeSearch('', app.urlParams));
 	/** Tingkat jangkauan menjadi judul kelompok, supaya nama lokasi di pemilih yang tertutup selalu utuh. */
@@ -36,7 +40,7 @@
 		if (el.tabIndex < 0 && !el.hasAttribute('tabindex')) el.tabIndex = -1;
 		el.focus();
 	}
-	const jumpDetails = () => jump(onHistory ? 'main > .page' : 'aside.side .panels');
+	const jumpDetails = () => jump(onMap ? 'aside.side .panels' : 'main > .page');
 
 	onMount(() =>
 		registerShortcuts([
@@ -68,13 +72,14 @@
 
 <header class="bar">
 	<div class="skips">
-		<button class="btn" onclick={jumpDetails}>{onHistory ? 'Lompat ke isi' : 'Lompat ke rincian'}</button>
-		{#if !onHistory}<button class="btn" onclick={() => jump('.maplibregl-canvas', '.mapcol')}>Lompat ke peta</button>{/if}
+		<button class="btn" onclick={jumpDetails}>{onMap ? 'Lompat ke rincian' : 'Lompat ke isi'}</button>
+		{#if onMap}<button class="btn" onclick={() => jump('.maplibregl-canvas', '.mapcol')}>Lompat ke peta</button>{/if}
 	</div>
 	<div class="lead">
 		<a class="brand" href="{resolve('/')}{query}" aria-label="Clout, halaman prakiraan">Clout</a>
 		<nav aria-label="Halaman">
-			<a href="{resolve('/')}{query}" aria-current={onHistory ? undefined : 'page'}>Prakiraan</a>
+			<a href="{resolve('/')}{query}" aria-current={onMap ? 'page' : undefined}>Prakiraan</a>
+			<a href="{resolve('/analisis')}{query}" aria-current={onAnalysis ? 'page' : undefined}>Analisis</a>
 			<a href="{resolve('/riwayat')}{query}" aria-current={onHistory ? 'page' : undefined}>Riwayat</a>
 		</nav>
 	</div>
@@ -94,7 +99,7 @@
 			</select>
 		</label>
 
-		{#if !onHistory}
+		{#if onMap}
 			<div class="seg" role="group" aria-label="Rentang waktu">
 				{#each RANGES as r (r)}
 					<button aria-pressed={app.rangeH === r} onclick={() => setRange(r)}>{r} jam</button>
@@ -265,6 +270,21 @@
 		white-space: nowrap;
 	}
 
+	/* layar 1366: sela dirapatkan supaya nama lokasi di pemilih tetap utuh */
+	@media (min-width: 1101px) and (max-width: 1440px) {
+		.lead {
+			gap: 12px;
+		}
+		nav {
+			gap: 10px;
+		}
+		.controls {
+			gap: 8px;
+		}
+		.seg button {
+			padding-inline: 8px;
+		}
+	}
 	@media (max-width: 1100px) {
 		.bar {
 			flex-wrap: wrap;

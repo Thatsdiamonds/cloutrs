@@ -4,7 +4,7 @@
 	import type { GetKind } from '../api/types';
 	import { app } from '../state/app.svelte';
 
-	const KINDS: GetKind[] = ['locations', 'map', 'alerts', 'forecast', 'compare', 'scores', 'history', 'insights', 'ai_context'];
+	const KINDS: GetKind[] = ['locations', 'map', 'alerts', 'forecast', 'compare', 'scores', 'history', 'insights', 'ai_context', 'analysis'];
 	const active = $derived(app.faults.faults);
 	const only = $derived(app.faults.only);
 

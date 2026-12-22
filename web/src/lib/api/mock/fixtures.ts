@@ -32,6 +32,7 @@ import type {
 	SourceHealth
 } from '../types';
 import { coverageAt } from '../../util/geo';
+import { analysis } from './fixtures-analysis';
 
 const H = 3600;
 const OFFSET = 25200;
@@ -162,7 +163,7 @@ export const MOCK_LOCATIONS: Location[] = BASE_LOCATIONS.map((l) => {
 	};
 });
 
-interface ModelDef {
+export interface ModelDef {
 	id: string;
 	label: string;
 	bias: number; // °C
@@ -188,17 +189,22 @@ const ATTRIBUTION: Attribution[] = [
 
 /* ---------- derau deterministik ---------- */
 
-function hash(s: string): number {
+const HASHES = new Map<string, number>();
+
+export function hash(s: string): number {
+	const known = HASHES.get(s);
+	if (known !== undefined) return known;
 	let h = 2166136261;
 	for (let i = 0; i < s.length; i++) {
 		h ^= s.charCodeAt(i);
 		h = Math.imul(h, 16777619);
 	}
+	HASHES.set(s, h >>> 0);
 	return h >>> 0;
 }
 
 /** 0..1 dari (benih, n) */
-function rnd(seed: number, n: number): number {
+export function rnd(seed: number, n: number): number {
 	let t = (seed + Math.imul(n | 0, 0x9e3779b1)) | 0;
 	t = Math.imul(t ^ (t >>> 15), t | 1);
 	t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
@@ -206,7 +212,7 @@ function rnd(seed: number, n: number): number {
 }
 
 /** derau halus -1..1 dengan simpul setiap `step` jam */
-function smooth(seed: number, hour: number, step: number): number {
+export function smooth(seed: number, hour: number, step: number): number {
 	const x = hour / step;
 	const i = Math.floor(x);
 	const f = x - i;
@@ -217,35 +223,35 @@ function smooth(seed: number, hour: number, step: number): number {
 }
 
 /** batas peluang pada kontrak: tidak pernah 0% atau 100% */
-const clampProb = (p: number): number => Math.min(0.98, Math.max(0.02, p));
+export const clampProb = (p: number): number => Math.min(0.98, Math.max(0.02, p));
 
-const r1 = (v: number): number => Math.round(v * 10) / 10;
-const r2 = (v: number): number => Math.round(v * 100) / 100;
-const r3 = (v: number): number => Math.round(v * 1000) / 1000;
+export const r1 = (v: number): number => Math.round(v * 10) / 10;
+export const r2 = (v: number): number => Math.round(v * 100) / 100;
+export const r3 = (v: number): number => Math.round(v * 1000) / 1000;
 
 /* ---------- "kebenaran" dan model ---------- */
 
-interface Site {
+export interface Site {
 	seed: number;
 	base: number;
 	amp: number;
 	wet: number;
 }
 
-function site(loc: Location): Site {
+export function site(loc: Location): Site {
 	const seed = hash(loc.id);
 	const upland = loc.id === 'malang' ? -3.2 : 0;
 	return { seed, base: 27.6 + upland + (rnd(seed, 1) - 0.5), amp: 3.4 + rnd(seed, 2), wet: 0.8 + rnd(seed, 3) * 0.5 };
 }
 
-const localHour = (hour: number): number => (((hour + 7) % 24) + 24) % 24;
+export const localHour = (hour: number): number => (((hour + 7) % 24) + 24) % 24;
 
-function truthT(s: Site, hour: number): number {
+export function truthT(s: Site, hour: number): number {
 	return s.base + s.amp * Math.cos(((localHour(hour) - 14) / 24) * 2 * Math.PI) + smooth(s.seed + 11, hour, 9) * 1.1;
 }
 
 /** mm selama jam yang berakhir di `hour` */
-function truthP(s: Site, hour: number): number {
+export function truthP(s: Site, hour: number): number {
 	const lh = localHour(hour);
 	const day = Math.floor((hour + 7) / 24);
 	const wetDay = rnd(s.seed + 23, day); // 0..1
@@ -255,28 +261,28 @@ function truthP(s: Site, hour: number): number {
 	return v > 0 ? v : 0;
 }
 
-function truthWs(s: Site, hour: number): number {
+export function truthWs(s: Site, hour: number): number {
 	return Math.max(1, 9 + 5 * Math.sin(((localHour(hour) - 9) / 24) * 2 * Math.PI) + smooth(s.seed + 41, hour, 7) * 4);
 }
-function truthWd(s: Site, hour: number): number {
+export function truthWd(s: Site, hour: number): number {
 	return (((285 + smooth(s.seed + 43, hour, 12) * 50) % 360) + 360) % 360;
 }
-function truthRh(s: Site, hour: number): number {
+export function truthRh(s: Site, hour: number): number {
 	return Math.min(99, Math.max(45, 78 - 14 * Math.cos(((localHour(hour) - 14) / 24) * 2 * Math.PI) + smooth(s.seed + 47, hour, 8) * 6));
 }
-function truthTcc(s: Site, hour: number): number {
+export function truthTcc(s: Site, hour: number): number {
 	return Math.min(100, Math.max(5, 62 + smooth(s.seed + 53, hour, 6) * 35 + truthP(s, hour) * 8));
 }
 
-function modelT(s: Site, m: ModelDef, hour: number): number {
+export function modelT(s: Site, m: ModelDef, hour: number): number {
 	return truthT(s, hour + m.lag * 0.5) + m.bias + smooth(s.seed + hash(m.id), hour, 5) * m.noise;
 }
-function modelP(s: Site, m: ModelDef, hour: number): number {
+export function modelP(s: Site, m: ModelDef, hour: number): number {
 	const k = 0.6 + ((smooth(s.seed + hash(m.id) + 5, hour, 6) + 1) / 2) * 0.9;
 	return truthP(s, hour - m.lag) * m.wet * k;
 }
 
-interface Weights {
+export interface Weights {
 	t: Record<string, number>;
 	rain: Record<string, number>;
 }
@@ -298,9 +304,9 @@ const FROZEN_AGE_H = 50;
 
 const modelsIn = (o: Pick<FixtureOptions, 'frozen'>): ModelDef[] => (o.frozen ? MOCK_MODELS.filter((m) => m.id !== FROZEN_ID) : MOCK_MODELS);
 /** Model yang ikut gabungan: yang punya bobot. */
-const weighted = (w: Weights): ModelDef[] => MOCK_MODELS.filter((m) => m.id in w.rain);
+export const weighted = (w: Weights): ModelDef[] => MOCK_MODELS.filter((m) => m.id in w.rain);
 
-function weightsFor(o: Pick<FixtureOptions, 'frozen'>, loc?: Location): Weights {
+export function weightsFor(o: Pick<FixtureOptions, 'frozen'>, loc?: Location): Weights {
 	const models = modelsIn(o);
 	if (loc?.coverage === 'none') return equalWeights(models);
 	const t: Record<string, number> = {};
@@ -326,7 +332,7 @@ interface Blend {
 	spread: number;
 }
 
-function blendAt(s: Site, w: Weights, hour: number): Blend {
+export function blendAt(s: Site, w: Weights, hour: number): Blend {
 	let t = 0;
 	let p = 0;
 	const vals: number[] = [];
@@ -342,7 +348,7 @@ function blendAt(s: Site, w: Weights, hour: number): Blend {
 }
 
 /** peluang hujan blok 3 jam yang dimulai pada `hour0` = porsi berbobot model >= ambang, dalam batas kontrak */
-function rainProbBlock(s: Site, w: Weights, hour0: number): number {
+export function rainProbBlock(s: Site, w: Weights, hour0: number): number {
 	let p = 0;
 	for (const m of weighted(w)) {
 		let sum = 0;
@@ -353,7 +359,7 @@ function rainProbBlock(s: Site, w: Weights, hour0: number): number {
 }
 
 /** Kategori BMKG simulasi untuk blok yang dimulai pada `hour0`; satu nilai yang sama di prakiraan dan perbandingan. */
-function bmkgRain(s: Site, hour0: number): 0 | 1 {
+export function bmkgRain(s: Site, hour0: number): 0 | 1 {
 	const truth = truthP(s, hour0 + 1) + truthP(s, hour0 + 2) + truthP(s, hour0 + 3);
 	return truth * (0.7 + rnd(s.seed + 71, hour0)) >= 0.5 ? 1 : 0;
 }
@@ -364,13 +370,13 @@ function rainPhrase(p: number, singleBlock: boolean): string {
 	return pc >= 60 ? 'kemungkinan besar hujan' : pc >= 20 ? 'bisa hujan, bisa tidak' : 'kemungkinan besar tidak hujan';
 }
 
-function confidenceAt(prob: number, spread: number): number {
+export function confidenceAt(prob: number, spread: number): number {
 	const agree = Math.abs(prob - 0.5) * 2; // 1 = model sepakat
 	return Math.min(0.97, Math.max(0.2, 0.35 + 0.45 * agree + 0.2 * (1 - Math.min(1, spread / 1.5))));
 }
 
 /** awal blok 3 jam (sejajar 00/03/06 WIB) yang memuat jam mulai `hour` */
-const blockStart = (hour: number): number => hour - (((hour + 7) % 3) + 3) % 3;
+export const blockStart = (hour: number): number => hour - (((hour + 7) % 3) + 3) % 3;
 
 /* ---------- envelope ---------- */
 
@@ -458,7 +464,7 @@ function envelope<K extends GetKind>(kind: K, key: string, data: DataByKind[K], 
 	} as EnvelopeOf<K>;
 }
 
-function findLoc(id: string): Location | null {
+export function findLoc(id: string): Location | null {
 	return MOCK_LOCATIONS.find((l) => l.id === id) ?? null;
 }
 
@@ -529,7 +535,7 @@ function confLabel(c: number): 'tinggi' | 'sedang' | 'rendah' {
 }
 
 /** Laporan METAR simulasi: sama dengan deret observasi pada perbandingan, sesekali hilang. */
-function obsReport(s: Site, hour: number): Omit<ObservedNow, 'at' | 'station'> | null {
+export function obsReport(s: Site, hour: number): Omit<ObservedNow, 'at' | 'station'> | null {
 	if (rnd(s.seed + 91, hour) < 0.04) return null;
 	return {
 		t: Math.round(truthT(s, hour)),
@@ -799,7 +805,7 @@ function compare(loc: Location, o: FixtureOptions): CompareData {
 	return { location_id: loc.id, times, now_index: 24, series, rain_strip: { threshold_mm: 0.5, times: stimes, rows } };
 }
 
-function isoDay(epoch: number): string {
+export function isoDay(epoch: number): string {
 	return new Date((epoch + OFFSET) * 1000).toISOString().slice(0, 10);
 }
 
@@ -1080,6 +1086,8 @@ export function buildFixture<K extends GetKind>(kind: K, key: string, o: Fixture
 			return wrap('insights', loc.id, insights(loc, o));
 		case 'ai_context':
 			return wrap('ai_context', loc.id, aiContext(loc, o, o.aiConfigured ?? true));
+		case 'analysis':
+			return wrap('analysis', loc.id, analysis(loc, o));
 	}
 	return { ok: false, notFound: true };
 }

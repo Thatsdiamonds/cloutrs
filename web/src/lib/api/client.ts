@@ -60,7 +60,8 @@ const PATHS: Record<GetKind, string> = {
 	history: '/history',
 	alerts: '/alerts',
 	insights: '/insights',
-	ai_context: '/ai/context'
+	ai_context: '/ai/context',
+	analysis: '/analysis'
 };
 
 const AI_TIMEOUT_MS = 30_000;

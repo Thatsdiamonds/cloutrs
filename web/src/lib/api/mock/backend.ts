@@ -84,7 +84,8 @@ const KIND_BY_PATH: Record<string, GetKind> = {
 	'/history': 'history',
 	'/alerts': 'alerts',
 	'/insights': 'insights',
-	'/ai/context': 'ai_context'
+	'/ai/context': 'ai_context',
+	'/analysis': 'analysis'
 };
 
 function abortError(): DOMException {
@@ -130,7 +131,7 @@ const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !
 /** menaburkan null dan memendekkan sebagian kolom */
 function sprinkleNulls(v: unknown, key: string, seed: { n: number }): unknown {
 	if (Array.isArray(v)) {
-		if (key === 'times' || key === 'bbox' || key === 'polygons') return v;
+		if (['times', 'bbox', 'polygons', 'sectors', 'edges_kmh', 't_err_q'].includes(key)) return v;
 		if (v.length > 3 && v.every((x) => x === null || typeof x === 'number')) {
 			const out = v.map((x) => ((seed.n = (seed.n * 1103515245 + 12345) & 0x7fffffff) % 100 < 22 ? null : x));
 			return key === 't' || key === 'rain_prob' ? out.slice(0, Math.max(1, out.length - 4)) : out;
@@ -171,6 +172,8 @@ function emptyData(kind: GetKind, d: Obj): Obj {
 			return { alerts: [] };
 		case 'insights':
 			return { insights: [] };
+		case 'analysis':
+			return { ...d, runs: [], verification: null, station: null, notes: { verification: null, station: null } };
 		default:
 			return d;
 	}

@@ -56,8 +56,10 @@
 		/** epoch detik garis "sekarang"; null = tidak ada */
 		nowAt?: number | null;
 		zeroBased?: boolean;
+		/** batas tetap sumbu y; menggantikan batas yang dihitung dari data */
+		yRange?: readonly [number, number] | null;
 		band?: ChartBand | null;
-		digits?: 0 | 1 | 2;
+		digits?: 0 | 1 | 2 | 3;
 		/** label sumbu waktu di bawah grafik */
 		xLabels?: boolean;
 		/** deret harian: label sumbu dan tooltip berupa tanggal, bukan jam */
@@ -79,6 +81,7 @@
 		xMax = null,
 		nowAt = null,
 		zeroBased = false,
+		yRange = null,
 		band = null,
 		digits = 1,
 		xLabels = true,
@@ -109,7 +112,7 @@
 	let lastFocus: string | null = null;
 
 	const structure = $derived(
-		series.map((s) => `${s.id}:${s.color}:${s.mark ?? 'line'}:${s.muted ? 1 : 0}:${s.width ?? 2}:${s.alpha ?? 1}:${s.stepped ? 1 : 0}`).join('|') + `#${xLabels}#${zeroBased}#${controlled}`
+		series.map((s) => `${s.id}:${s.color}:${s.mark ?? 'line'}:${s.muted ? 1 : 0}:${s.width ?? 2}:${s.alpha ?? 1}:${s.stepped ? 1 : 0}`).join('|') + `#${xLabels}#${zeroBased}#${controlled}#${yRange?.join(',') ?? ''}`
 	);
 	const hasData = $derived(times.length > 1 && series.some((s) => s.values.some((v) => v !== null)));
 	const range = $derived<[number, number]>([xMin ?? times[0] ?? 0, xMax ?? times[times.length - 1] ?? 1]);
@@ -244,6 +247,7 @@
 				x: { time: false, range: () => range },
 				y: {
 					range: (_u, dataMin, dataMax) => {
+						if (yRange) return [yRange[0], yRange[1]];
 						const b = bandExtent();
 						const min = b ? Math.min(dataMin ?? b[0], b[0]) : dataMin;
 						const max = b ? Math.max(dataMax ?? b[1], b[1]) : dataMax;

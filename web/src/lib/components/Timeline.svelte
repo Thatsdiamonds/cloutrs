@@ -18,6 +18,7 @@
 	import { onMount, untrack } from 'svelte';
 	import { quartOut } from 'svelte/easing';
 	import { slide } from 'svelte/transition';
+	import { resolve } from '$app/paths';
 	import type { CompareSeries, N, RainStripRow } from '../api/types';
 	import { TERMS } from '../copy';
 	import { registerShortcuts } from '../keys';
@@ -29,6 +30,7 @@
 	import { BLOCK_S, blockIndexOf, blockMeans, countPresent, modelSpread, rainVotes, seriesVar, shortLabel, thinRanges, windOffsets, type Spread, type TimeRange } from '../util/series';
 	import { compass, fmtClock, fmtDayClock, localParts, zoneLabel } from '../util/time';
 	import { blockOf, hourSpanLabel, locate, nearestSample } from '../util/timepos';
+	import { mergeSearch } from '../util/urlstate';
 	import HeatStrip, { type HeatRow } from './HeatStrip.svelte';
 	import LineChart, { type ChartBand, type ChartSeries } from './LineChart.svelte';
 	import Panel from './Panel.svelte';
@@ -546,6 +548,7 @@
 </script>
 
 {#snippet closeBtn()}
+	<a class="btn quiet" href="{resolve('/analisis')}{mergeSearch('', app.urlParams)}">Analisis lengkap</a>
 	<button class="btn quiet" onclick={() => app.clearPick()}>Tutup</button>
 {/snippet}
 

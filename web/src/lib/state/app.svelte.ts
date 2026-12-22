@@ -156,6 +156,8 @@ class App {
 	/** Panel bantuan pintasan papan ketik terbuka. */
 	helpOpen = $state(false);
 	historyActive = $state(false);
+	/** Halaman Analisis terbuka: semua payload lokasi diambil, termasuk rincian `analysis`. */
+	analysisActive = $state(false);
 
 	faults = $state.raw<MockState>(EMPTY_FAULTS);
 	cacheBackend = $state<'idb' | 'memory'>('idb');
@@ -169,12 +171,14 @@ class App {
 	aiContext!: Live<'ai_context'>;
 	history!: Live<'history'>;
 	insights!: Live<'insights'>;
+	analysis!: Live<'analysis'>;
 
 	client!: Client;
 	#ticker: Ticker | null = null;
 	#cleanup: Array<() => void> = [];
 	#starting: Promise<void> | null = null;
 	#compareMounted = false;
+	#compareVisible = false;
 	/** koordinat `?tap=` dari URL yang belum bisa dicocokkan karena daftar lokasi belum datang */
 	#pendingTap = $state.raw<{ lat: number; lon: number } | null>(null);
 	/** `?loc=` yang dibawa URL saat dimuat; null setelah pengguna memilih sendiri */
@@ -230,7 +234,7 @@ class App {
 		const out = new Map<string, Attribution>();
 		for (const a of REQUIRED_ATTRIBUTION) out.set(a.name.toLowerCase(), a);
 		if (!this.started) return [...out.values()];
-		for (const live of [this.forecast, this.map, this.compare, this.locations, this.history]) {
+		for (const live of [this.forecast, this.map, this.compare, this.locations, this.history, this.analysis]) {
 			for (const a of live?.env?.attribution ?? []) out.set(a.name.toLowerCase(), a);
 		}
 		return [...out.values()];
@@ -312,6 +316,7 @@ class App {
 		this.aiContext = mk('ai_context');
 		this.history = mk('history');
 		this.insights = mk('insights');
+		this.analysis = mk('analysis');
 
 		const ticker = new Ticker(
 			{
@@ -374,7 +379,7 @@ class App {
 	}
 
 	#all(): Array<Live<GetKind>> {
-		return [this.locations, this.map, this.alerts, this.forecast, this.compare, this.scores, this.aiContext, this.history, this.insights] as unknown as Array<Live<GetKind>>;
+		return [this.locations, this.map, this.alerts, this.forecast, this.compare, this.scores, this.aiContext, this.history, this.insights, this.analysis] as unknown as Array<Live<GetKind>>;
 	}
 
 	/**
@@ -419,8 +424,7 @@ class App {
 		this.forecast.res.setKey(id);
 		this.aiContext.res.setKey(id);
 		this.#syncCompare();
-		this.history.res.setKey(this.historyActive ? id : null);
-		this.insights.res.setKey(this.historyActive ? id : null);
+		this.#syncPages();
 	}
 
 	/** Pilihan eksplisit lewat daftar atau pemilih lokasi: tidak ada koordinat ketukan. */
@@ -694,8 +698,8 @@ class App {
 		const def = this.started ? (this.locations?.data?.default_location_id ?? null) : null;
 		const tap = this.tapInfo;
 		const params = encodeUrlState({
-			// lokasi bawaan yang belum pernah dipilih tidak perlu ditulis
-			loc: id !== null && (this.picked || id !== def) ? id : null,
+			// lokasi bawaan yang belum pernah dipilih tidak perlu ditulis, kecuali di halaman Analisis yang tautannya selalu menyebut lokasi
+			loc: id !== null && (this.picked || this.analysisActive || id !== def) ? id : null,
 			compare: this.picked,
 			t: this.cursorT,
 			tap: tap && !tap.onPoint ? { lat: tap.lat, lon: tap.lon } : this.#pendingTap
@@ -712,7 +716,7 @@ class App {
 	 * dan hanya selama panelnya terpasang. Kunci null menghentikan permintaan yang sedang berjalan.
 	 */
 	#syncCompare(): void {
-		const id = this.picked && this.#compareMounted ? this.locationId : null;
+		const id = this.analysisActive || (this.picked && this.#compareMounted) ? this.locationId : null;
 		this.compare?.res.setKey(id);
 		this.scores?.res.setKey(id);
 	}
@@ -725,17 +729,36 @@ class App {
 
 	/** Panel perbandingan terlihat di layar atau tidak: di luar layar datanya disimpan tetapi tidak diperbarui. */
 	setCompareVisible(visible: boolean): void {
-		this.compare?.res.setPaused(!visible);
-		this.scores?.res.setPaused(!visible);
-		if (visible) this.#ticker?.tick();
+		this.#compareVisible = visible;
+		this.#pauseCompare();
+	}
+
+	#pauseCompare(): void {
+		const paused = !this.#compareVisible && !this.analysisActive;
+		this.compare?.res.setPaused(paused);
+		this.scores?.res.setPaused(paused);
+		if (!paused) this.#ticker?.tick();
 	}
 
 	/** Halaman Riwayat menyalakan dua sumber tambahan; di luar itu keduanya tidak diambil. */
 	setHistoryActive(active: boolean): void {
 		this.historyActive = active;
-		const id = active ? this.locationId : null;
-		this.history?.res.setKey(id);
-		this.insights?.res.setKey(id);
+		this.#syncPages();
+	}
+
+	/** Halaman Analisis menyalakan semua payload lokasi; `analysis` tidak pernah diambil di halaman lain. */
+	setAnalysisActive(active: boolean): void {
+		this.analysisActive = active;
+		this.#syncPages();
+		this.#syncCompare();
+		this.#pauseCompare();
+	}
+
+	#syncPages(): void {
+		const history = this.historyActive || this.analysisActive ? this.locationId : null;
+		this.history?.res.setKey(history);
+		this.insights?.res.setKey(history);
+		this.analysis?.res.setKey(this.analysisActive ? this.locationId : null);
 	}
 
 	savePrefs(): void {

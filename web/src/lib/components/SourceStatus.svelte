@@ -23,7 +23,8 @@
 		scores: 'Papan skor',
 		ai_context: 'Bahan Tanya AI',
 		history: 'Riwayat',
-		insights: 'Catatan'
+		insights: 'Catatan',
+		analysis: 'Rincian analisis'
 	};
 
 	const sources = $derived(app.sources);
@@ -32,7 +33,7 @@
 	const active = $derived(sources.filter((s) => s.state !== 'disabled').length);
 
 	const lives = $derived(
-		([app.locations, app.map, app.alerts, app.forecast, app.compare, app.scores, app.aiContext, app.history, app.insights] as unknown as Array<Live<GetKind>>).filter(
+		([app.locations, app.map, app.alerts, app.forecast, app.compare, app.scores, app.aiContext, app.history, app.insights, app.analysis] as unknown as Array<Live<GetKind>>).filter(
 			(l) => l.view.key !== null
 		)
 	);
