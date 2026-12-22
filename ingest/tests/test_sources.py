@@ -17,8 +17,9 @@ def test_num_and_bounded_reject_garbage():
 
 
 @pytest.mark.parametrize("wx,expected", [
-    ("+TSRA", 1), ("-RA", 1), ("DZ", 1), ("TS", 1), ("VCTS", 0), ("VCSH", 0), ("RERA", 0), ("BR", 0), ("HZ", 0),
-    ("VCTS -RA", 1), ("", 0), (None, 0), ("M", 0),
+    ("+TSRA", 1), ("-RA", 1), ("DZ", 1), ("-DZ BR", 1), ("-SHRA", 1), ("VCTS -RA", 1), ("-TS RA", 1),
+    ("TS", 0), ("-TS", 0), ("TS HZ", 0), ("VCTS", 0), ("VCSH", 0), ("VCSHRA", 0), ("RERA", 0), ("RETSRA", 0),
+    ("BR", 0), ("HZ", 0), ("", 0), (None, 0), ("M", 0),
 ])
 def test_metar_rain_codes(wx, expected):
     assert metar.is_rain(wx) == expected
@@ -31,9 +32,11 @@ def test_metar_csv_units_and_bad_rows():
         "WARR,bukan-tanggal,86.00,79.0,10.00,270.00,0.00,M\n"
         "WARR,2026-12-22 08:30,M,M,M,M,M,M\n"
         "WARR,2026-12-22 09:00,9999,150,M,400,M,VCTS\n"
+        "WARR,2026-12-22 09:30,86.00,79.0,10.00,270.00,0.00,TS\n"
     )
     obs = metar.parse_csv(text)
-    assert len(obs) == 3
+    assert len(obs) == 4
+    assert obs[3].rain == 0 and obs[3].raw_wx == "TS", "guntur tanpa hujan bukan hujan, tetapi kode mentahnya tetap disimpan"
     first = obs[0]
     assert first.t == pytest.approx(30.0) and first.ws == pytest.approx(18.52) and first.precip == pytest.approx(2.54)
     assert first.rain == 1 and first.raw_wx == "+TSRA"

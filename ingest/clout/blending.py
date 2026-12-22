@@ -11,7 +11,7 @@ import numpy as np
 
 from clout import blendmath as bm
 from clout.config import RAIN_3H_MM, RAIN_DAILY_MM
-from clout.dataset import Grid, Truth, block_sums, day_sums, events
+from clout.dataset import Grid, Truth, block_sums, day_sums, events, window_sums
 
 WINDOW_DAYS = 30        # jendela latih bergulir
 MIN_TRAIN_DAYS = 10     # di bawah ini: bobot rata, tanpa koreksi bias
@@ -19,11 +19,13 @@ TEMP_POWER = 1.0        # bobot suhu ∝ 1/MAE^power
 MIN_T_PAIRS = 72        # pasangan suhu minimal agar model diberi bobot
 MIN_RAIN_DAYS = 8
 MIN_RAIN_BLOCKS = 40
-MIN_OFFICIAL_BLOCKS = 6 # blok BMKG minimal per hari agar kategori harian dipakai
+MIN_OFFICIAL_BLOCKS = 6 # blok BMKG minimal per hari agar kategori harian dipakai; sebanding untuk sisa hari
+MIN_DAY_MODELS = 2      # model berprakiraan lengkap minimal agar peluang harian ditampilkan
 
 # Keyakinan (heuristik v0, divalidasi di backtest): 0,6 × kesepakatan + 0,4 × rekam jejak
 CONF_HIGH, CONF_MID = 0.66, 0.40
-CONFIDENCE_STATUS = "experimental"   # ubah ke 'validated' hanya setelah label terbukti membedakan di backtest
+# Ubah ke 'validated' hanya setelah label terbukti membedakan pada semua lead di backtest, dan bertahan saat datanya bertambah.
+CONFIDENCE_STATUS = "experimental"
 SPREAD_ZERO_C = 2.0     # sebaran antarmodel yang dianggap "tidak sepakat sama sekali"
 MAE_ZERO_C = 2.0
 BRIER_ZERO = 0.25       # Brier prakiraan tanpa informasi (selalu 50%)
@@ -80,6 +82,12 @@ def equal_params(models: list[str]) -> Params:
                   dict(bm.IDENTITY_CAL), dict(bm.IDENTITY_CAL), np.full(m, nan), nan, nan, nan)
 
 
+def official_day(cat3: np.ndarray) -> np.ndarray:
+    """(D, blok) → (D,): hujan menurut sumber resmi bila ada blok yang hujan; NaN bila blok yang terisi terlalu sedikit."""
+    need = -(-MIN_OFFICIAL_BLOCKS * cat3.shape[1] // 8)
+    return np.where(np.isfinite(cat3).sum(axis=1) >= need, (np.nansum(cat3, axis=1) > 0).astype(float), np.nan)
+
+
 def voters(P: np.ndarray, cat3: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
     """Kejadian hujan per pemilih: (M+1, D, 8) dan (M+1, D). Baris terakhir = sumber resmi."""
     e3 = events(block_sums(P), RAIN_3H_MM)
@@ -87,9 +95,7 @@ def voters(P: np.ndarray, cat3: np.ndarray | None) -> tuple[np.ndarray, np.ndarr
     D = P.shape[1]
     if cat3 is None:
         cat3 = np.full((D, 8), np.nan)
-    known = np.isfinite(cat3).sum(axis=1)
-    cat_d = np.where(known >= MIN_OFFICIAL_BLOCKS, (np.nansum(cat3, axis=1) > 0).astype(float), np.nan)
-    return np.concatenate([e3, cat3[None]], axis=0), np.concatenate([ed, cat_d[None]], axis=0)
+    return np.concatenate([e3, cat3[None]], axis=0), np.concatenate([ed, official_day(cat3)[None]], axis=0)
 
 
 def _fallback(w: np.ndarray, usable: np.ndarray) -> np.ndarray:
@@ -120,10 +126,11 @@ def fit(grid: Grid, truth: Truth, sl: slice) -> Params:
 
     p3_raw, pd_raw = bm.vote(e3, w_r3), bm.vote(ed, w_rd)
     cal3, cald = bm.fit_calibration(p3_raw, O3), bm.fit_calibration(pd_raw, Od)
+    p3 = bm.apply_calibration(p3_raw, cal3)
     t_blend = bm.wmean(Tc, w_t)
     hist_t = bm.mae(t_blend[None], To)[0][0]
-    hist3 = bm.brier(bm.apply_calibration(p3_raw, cal3)[None], O3)[0][0]
-    histd = bm.brier(bm.apply_calibration(pd_raw, cald)[None], Od)[0][0]
+    hist3 = bm.brier(p3[None], O3)[0][0]
+    histd = bm.brier(within_blocks(bm.apply_calibration(pd_raw, cald), p3)[None], Od)[0][0]
     return Params("verified", list(grid.models), n_days, bias, w_t, w_r3, w_rd, cal3, cald, mae_t,
                   float(hist_t), float(hist3), float(histd))
 
@@ -136,13 +143,59 @@ class Blend:
     precip: np.ndarray      # (D, 24)
     precip3: np.ndarray     # (D, 8)
     precipd: np.ndarray     # (D,)
-    p3: np.ndarray          # (D, 8) peluang >= 0,5 mm per blok
-    pd: np.ndarray          # (D,)  peluang >= 1 mm per hari
+    p3: np.ndarray          # (D, 8) peluang hujan tercatat di stasiun per blok; pada bobot rata: porsi model yang hujan
+    pd: np.ndarray          # (D,)  peluang hujan tercatat di stasiun per hari; pada bobot rata: porsi model yang hujan
     agree_d: np.ndarray     # (D,)  porsi model (tak berbobot) yang memprakirakan hujan harian
     n_vote_d: np.ndarray    # (D,)  jumlah model yang ikut memilih harian
     conf: np.ndarray        # (D, 24)
     conf3: np.ndarray       # (D, 8)
     confd: np.ndarray       # (D,)
+
+
+@dataclass
+class DayOutlook:
+    """Angka hujan harian dari satu rentang blok 3 jam yang sama untuk semua hari: (D,) tiap kolom."""
+    p: np.ndarray           # peluang hujan tercatat di stasiun; pada bobot rata: porsi model yang memprakirakan hujan
+    precip: np.ndarray
+    agree: np.ndarray       # porsi model (tak berbobot) yang memprakirakan hujan di rentang itu
+    n_vote: np.ndarray      # jumlah model yang prakiraannya cukup lengkap di rentang itu
+    conf: np.ndarray
+
+
+def within_blocks(p: np.ndarray, blocks: np.ndarray) -> np.ndarray:
+    """Jaga peluang satu rentang (…) di antara peluang blok tertinggi dan jumlah peluang blok-bloknya (…, blok).
+
+    Hujan di satu blok berarti hujan di rentangnya, dan rentang tidak bisa lebih mungkin hujan daripada jumlah
+    blok-bloknya. Batas atas hanya berlaku bila semua bloknya diketahui; NaN pada `p` tetap NaN.
+    """
+    known = np.isfinite(blocks)
+    lowest = np.where(known, blocks, 0.0).max(axis=-1)
+    highest = np.where(known.all(axis=-1), np.where(known, blocks, 0.0).sum(axis=-1), 1.0)
+    return np.maximum(np.minimum(p, highest), lowest)
+
+
+def day_outlook(params: Params, P: np.ndarray, cat3: np.ndarray | None, p3: np.ndarray, start_block: int = 0) -> DayOutlook:
+    """Peluang hujan tiap hari dari blok `start_block` sampai pukul 24.00: P (M, D, 24), cat3 (D, 8), p3 (D, 8).
+
+    Suara model dihitung dari jumlah hujan di rentang itu saja, lalu memakai bobot dan kalibrasi harian. Kalibrasi khusus
+    untuk sisa hari tidak dipakai: di luar sampel (4 stasiun, jam mulai 03 sampai 21) tidak terbukti lebih baik.
+
+    Peluang yang dikalibrasi dijaga oleh `within_blocks`, sehingga bila tinggal satu blok angkanya sama dengan peluang
+    blok itu. Batasnya menjaga angka harian dan angka per blok tidak saling bertentangan; skor Brier-nya setara dengan
+    atau tanpa batas. Pada bobot rata tidak ada batas: angkanya porsi model yang mencapai ambang harian dan harus tetap cocok
+    dengan kalimat "k dari n model", sedangkan porsi per blok memakai ambang takaran yang lebih rendah.
+    """
+    M, D = P.shape[:2]
+    if cat3 is None:
+        cat3 = np.full((D, 8), np.nan)
+    amount = window_sums(P[..., 3 * start_block:])
+    votes = events(amount, RAIN_DAILY_MM)
+    said = official_day(cat3[:, start_block:])
+    p = bm.apply_calibration(bm.vote(np.concatenate([votes, said[None]], axis=0), params.w_rd), params.cald)
+    if params.basis != "equal":
+        p = within_blocks(p, p3[:, start_block:])
+    return DayOutlook(p, bm.wmean(amount, params.w_rd[:M]), bm.wmean(votes, np.ones(M)), np.isfinite(votes).sum(axis=0),
+                      _daily_confidence(p, params))
 
 
 def _history_term(value: float, zero: float, basis: str) -> float:
@@ -152,44 +205,33 @@ def _history_term(value: float, zero: float, basis: str) -> float:
     return term * 0.5 if basis == "borrowed" else term
 
 
-def apply(params: Params, T: np.ndarray, P: np.ndarray, cat3: np.ndarray | None, day_min_hours: np.ndarray | None = None) -> Blend:
-    """Terapkan parameter ke prakiraan (M, D, 24).
+def _daily_confidence(pd: np.ndarray, params: Params) -> np.ndarray:
+    history = _history_term(params.hist_bsd, BRIER_ZERO, params.basis)
+    return np.where(np.isfinite(pd), 0.6 * np.abs(2 * pd - 1) + 0.4 * history, np.nan)
 
-    day_min_hours: (D,) jumlah jam minimal agar jumlah harian dihitung (untuk hari berjalan yang tinggal sebagian).
-    """
+
+def apply(params: Params, T: np.ndarray, P: np.ndarray, cat3: np.ndarray | None) -> Blend:
+    """Terapkan parameter ke prakiraan (M, D, 24)."""
     M = T.shape[0]
     Tc = T - params.bias[:, None, :]
     t = bm.wmean(Tc, params.w_t)
     spread = bm.wstd(Tc, params.w_t)
     n_models = bm.count_models(Tc, params.w_t)
 
-    e3, ed = voters(P, cat3)
-    pday = day_sums(P)
-    if day_min_hours is not None:
-        n_hours = np.isfinite(P).sum(axis=-1)
-        partial = np.where(n_hours >= day_min_hours[None, :], np.nansum(P, axis=-1), np.nan)
-        pday = np.where(np.isfinite(pday), pday, partial)
-        ed = np.concatenate([events(pday, RAIN_DAILY_MM), ed[-1:]], axis=0)
-    p3 = bm.apply_calibration(bm.vote(e3, params.w_r3), params.cal3)
-    pd = bm.apply_calibration(bm.vote(ed, params.w_rd), params.cald)
-    wr3, wrd = params.w_r3[:M], params.w_rd[:M]
-
-    ones = np.ones(M)
-    agree_d = bm.wmean(ed[:M], ones)
-    n_vote_d = np.isfinite(ed[:M]).sum(axis=0)
+    p3 = bm.apply_calibration(bm.vote(voters(P, cat3)[0], params.w_r3), params.cal3)
+    day = day_outlook(params, P, cat3, p3)
+    wr3 = params.w_r3[:M]
 
     h_t = _history_term(params.hist_t_mae, MAE_ZERO_C, params.basis)
     h_3 = _history_term(params.hist_bs3, BRIER_ZERO, params.basis)
-    h_d = _history_term(params.hist_bsd, BRIER_ZERO, params.basis)
     agree_t = np.where(np.isfinite(spread), np.clip(1.0 - spread / SPREAD_ZERO_C, 0.0, 1.0), 0.0)
     conf_t = np.where(np.isfinite(t), 0.6 * agree_t + 0.4 * h_t, np.nan)
     conf3 = np.where(np.isfinite(p3), 0.6 * np.abs(2 * p3 - 1) + 0.4 * h_3, np.nan)
-    confd = np.where(np.isfinite(pd), 0.6 * np.abs(2 * pd - 1) + 0.4 * h_d, np.nan)
     conf3_h = np.repeat(conf3, 3, axis=-1)
     conf = np.where(np.isfinite(conf_t) & np.isfinite(conf3_h), 0.5 * conf_t + 0.5 * conf3_h,
                     np.where(np.isfinite(conf_t), conf_t, conf3_h))
-    return Blend(t, spread, n_models, bm.wmean(P, wr3), bm.wmean(block_sums(P), wr3), bm.wmean(pday, wrd),
-                 p3, pd, agree_d, n_vote_d, conf, conf3, confd)
+    return Blend(t, spread, n_models, bm.wmean(P, wr3), bm.wmean(block_sums(P), wr3), day.precip,
+                 p3, day.p, day.agree, day.n_vote, conf, conf3, day.conf)
 
 
 @dataclass
@@ -197,8 +239,8 @@ class Hindcast:
     """Blend untuk tiap hari lampau, disetel hanya dari hari-hari sebelumnya."""
     blend: Blend
     ens: Blend                  # pembanding: rata-rata sederhana semua model, tanpa koreksi apa pun
-    clim3: np.ndarray           # (D,) laju dasar blok hujan dari jendela latih
-    climd: np.ndarray           # (D,) laju dasar hari hujan dari jendela latih
+    clim3: np.ndarray           # (D, 8) porsi hujan tiap blok jam dari jendela latih, lihat blendmath.block_climatology
+    climd: np.ndarray           # (D,) porsi hari hujan dari jendela latih
     trained: np.ndarray         # (D,) bool: parameter hasil setel (bukan bobot rata)
 
 
@@ -215,7 +257,7 @@ def walk_forward(grid: Grid, truth: Truth, window: int = WINDOW_DAYS, min_train:
     D = len(grid.days)
     eq = equal_params(grid.models)
     blends, enses = [], []
-    clim3, climd, trained = np.full(D, np.nan), np.full(D, np.nan), np.zeros(D, dtype=bool)
+    clim3, climd, trained = np.full((D, 8), np.nan), np.full(D, np.nan), np.zeros(D, dtype=bool)
     for i in range(D):
         hi = max(0, i - gap)
         lo = max(0, hi - window)
@@ -223,7 +265,7 @@ def walk_forward(grid: Grid, truth: Truth, window: int = WINDOW_DAYS, min_train:
         params = fit(grid, truth, train) if hi - lo >= min_train else eq
         trained[i] = params.basis == "verified"
         if trained[i]:
-            clim3[i], climd[i] = bm.base_rate(truth.O3[train]), bm.base_rate(truth.Od[train])
+            clim3[i], climd[i] = bm.block_climatology(truth.O3[train]), bm.base_rate(truth.Od[train])
         day = slice(i, i + 1)
         cat = None if grid.cat3 is None else grid.cat3[day]
         blends.append(apply(params, grid.T[:, day], grid.P[:, day], cat))
@@ -288,6 +330,5 @@ def score_rows(grid: Grid, truth: Truth, hind: Hindcast, sl: slice, blend_only_t
             **_temp_scores(masked(b.t[sl], mask_h), To),
             **_rain_scores(masked(b.p3[sl], mask_3), O3, masked(b.pd[sl], keep), Od),
         }
-    clim3 = np.repeat(hind.clim3[sl][:, None], 8, axis=1)
-    rows["climatology"] = {**_EMPTY_T, **_rain_scores(clim3, O3, hind.climd[sl], Od)}
+    rows["climatology"] = {**_EMPTY_T, **_rain_scores(hind.clim3[sl], O3, hind.climd[sl], Od)}
     return rows

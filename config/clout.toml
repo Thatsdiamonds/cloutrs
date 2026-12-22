@@ -140,6 +140,17 @@ weights_from = "semarang"       # stasiun terdekat ±90 km; tidak ada observasi 
 # tier core       : inti blend
 # tier complement : ikut blend setelah koreksi bias (ECMWF bias dingin, hujan berlebih)
 # meta_dir        : direktori meta.json Open-Meteo untuk waktu inisialisasi run
+# stale_after_h, drop_after_h : boleh diisi per model untuk menggantikan nilai bawaan di [model_age]
+
+[model_age]
+# Umur prakiraan model (jam sejak model dijalankan) sebelum dianggap bermasalah.
+# Keenam model terbit tiap 6 jam dan tersedia 4,2–6,9 jam setelah dijalankan (meta.json Open-Meteo, 22 Des 2026), jadi
+# umur wajar paling tua ±13 jam; yang tercatat di forecast_runs sampai 12,2 jam. Satu run yang terlewat menjadikannya
+# ±19 jam. Batas 24 jam memberi kelonggaran 5 jam di atas itu.
+stale_after_h = 24
+# Sejak 48 jam, jam terdekat pun sudah berjarak dua hari dari saat model dijalankan dan besok sudah di luar 72 jam yang
+# pernah diverifikasi. Model setua ini dikeluarkan dari gabungan selama model lain masih cukup.
+drop_after_h = 48
 
 [[sources]]
 code = "icon_global"
@@ -148,6 +159,7 @@ label = "ICON"
 role = "model"
 tier = "core"
 resolution_km = 13
+meta_dir = "dwd_icon_global_native"
 
 [[sources]]
 code = "ukmo_global_deterministic_10km"

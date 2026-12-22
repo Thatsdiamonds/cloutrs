@@ -3,22 +3,22 @@ from __future__ import annotations
 
 import json
 import logging
-import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 
 import numpy as np
 import psycopg
 
-from clout import blending, text
+from clout import blending, freshness, text
 from clout import blendmath as bm
 from clout.backtest import history_days
-from clout.blending import Blend, Params, confidence_label
+from clout.blending import Blend, DayOutlook, Params, confidence_label
 from clout.config import RAIN_3H_MM, RAIN_DAILY_MM, WIB, Location, Settings
 from clout.coverage import DERIVED, NONE, OBSERVED, Plan, Resolved, resolve_settings
-from clout.dataset import MIN_HOURS_PER_DAY, Grid, Truth, block_sums, load_forecast, load_truth, local_days
+from clout.dataset import Grid, Truth, block_sums, load_forecast, load_truth, local_days, min_hours, observed_rain
 from clout.db import Ids, load_ids
 from clout.publish import bits, build_health, envelope, ints, lst, val, write_payload
+from clout.sources import bmkg_alerts
 
 log = logging.getLogger("clout.pipeline")
 
@@ -26,6 +26,8 @@ LEADS = {0: ("d0", "Beberapa jam sebelumnya"), 1: ("d1", "Sehari sebelumnya"), 2
 HORIZON_H = 72
 PAST_DAYS = 2            # hari lampau yang ikut dimuat untuk grafik perbandingan
 HISTORY_DAYS = 60
+BLOCK_S = 3 * 3600
+HEADLINE_TOMORROW_H = 20         # mulai jam ini kalimat utama membahas besok; sisa hari ini tetap ada di baris harian
 OBSERVED_NOW_MAX_AGE_S = 3 * 3600   # laporan stasiun lebih lama dari ini tidak disebut "sekarang"
 
 # Ambang label rekam jejak di peta. Heuristik: belum diuji apakah memisahkan lokasi yang baik dari yang lemah.
@@ -41,18 +43,6 @@ class Verif:
     window: slice
     rows: dict[str, dict]
     params: Params
-
-
-def _nanmax(a: np.ndarray, axis: int) -> np.ndarray:
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        return np.nanmax(a, axis=axis)
-
-
-def _nanmean(a: np.ndarray, axis: int | None = None):
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        return np.nanmean(a, axis=axis)
 
 
 # --------------------------------------------------------------------------- verifikasi
@@ -115,6 +105,8 @@ class Live:
     today_index: int
     now_ts: int
     hour_ts: int
+    start_block: int = 0             # blok 3 jam pertama hari ini yang belum berakhir
+    rest: DayOutlook | None = None   # hari ini mulai `start_block`; None selama hari ini masih dihitung sehari penuh
 
 
 def _select(use2_h: np.ndarray, b1: Blend, b2: Blend) -> Blend:
@@ -129,23 +121,47 @@ def _select(use2_h: np.ndarray, b1: Blend, b2: Blend) -> Blend:
     return Blend(**out)
 
 
-def live_blend(conn, lid: int, model_ids: dict[str, int], bmkg_id: int | None, p1: Params, p2: Params, now: datetime) -> Live:
+def live_blend(conn, lid: int, model_ids: dict[str, int], bmkg_id: int | None, p1: Params, p2: Params, now: datetime,
+               dropped: frozenset[str] = frozenset()) -> Live:
     today = now.astimezone(WIB).date()
     days = local_days(today - timedelta(days=PAST_DAYS), today + timedelta(days=3))
-    grid = load_forecast(conn, lid, model_ids, days, None, bmkg_id)
-    now_ts = int(now.timestamp())
-    remaining = int((grid.times[PAST_DAYS] > now_ts).sum())
-    min_hours = np.full(len(days), 22)
-    if remaining >= 3:
-        min_hours[PAST_DAYS] = min(22, remaining)
-    b1 = blending.apply(p1, grid.T, grid.P, grid.cat3, min_hours)
-    b2 = blending.apply(p2, grid.T, grid.P, grid.cat3, min_hours)
-    lead = _nanmax(grid.B, axis=0)
-    blend = _select(np.nan_to_num(lead, nan=0.0) >= 2, b1, b2)
+    return blend_live(load_forecast(conn, lid, model_ids, days, None, bmkg_id), p1, p2, int(now.timestamp()), dropped)
+
+
+def _only_used(grid: Grid, dropped: frozenset[str]) -> Grid:
+    """Salinan kisi tanpa nilai model yang dikeluarkan; kisi aslinya tetap dipakai untuk tampilan perbandingan."""
+    out = np.array([code in dropped for code in grid.models], dtype=bool)
+    if not out.any():
+        return grid
+
+    def blank(a: np.ndarray) -> np.ndarray:
+        return np.where(out[:, None, None], np.nan, a)
+
+    return replace(grid, T=blank(grid.T), P=blank(grid.P), X={k: blank(v) for k, v in grid.X.items()}, B=blank(grid.B))
+
+
+def blend_live(shown: Grid, p1: Params, p2: Params, now_ts: int, dropped: frozenset[str] = frozenset()) -> Live:
+    """Blend dari kisi yang sudah dimuat; hari ini ada di indeks PAST_DAYS. `dropped` = model yang terlalu lama."""
+    grid = _only_used(shown, dropped)
+    p1, p2 = freshness.without(p1, dropped), freshness.without(p2, dropped)
+    use2_h = freshness.majority_beyond(grid.B, 2)
+    blend = _select(use2_h, *(blending.apply(p, grid.T, grid.P, grid.cat3) for p in (p1, p2)))
+
+    def outlook(d: int, start: int = 0) -> DayOutlook:
+        # Dihitung dari peluang blok yang terpilih: bloknya bisa berasal dari dua set parameter pada hari yang sama.
+        day, params = slice(d, d + 1), p2 if use2_h[d, 3 * start:].any() else p1
+        return blending.day_outlook(params, grid.P[:, day], grid.cat3[day], blend.p3[day], start)
+
+    for d in range(len(grid.days)):
+        full = outlook(d)
+        blend.pd[d], blend.confd[d] = full.p[0], full.conf[0]
+    # Blok yang sedang berjalan ikut dihitung utuh, termasuk jamnya yang sudah lewat: hujan prakiraan dan kejadian yang
+    # diverifikasi sama-sama hanya dikenal per blok.
+    start = int((grid.block_starts[PAST_DAYS] + BLOCK_S <= now_ts).sum())
     ones = np.ones(len(grid.models))
     extra = {v: bm.wmean(grid.X[v], ones) for v in ("rh", "ws", "tcc")}
     extra["wd"] = bm.circular_mean_deg(grid.X["wd"])
-    return Live(grid, blend, extra, p1, PAST_DAYS, now_ts, now_ts - now_ts % 3600)
+    return Live(shown, blend, extra, p1, PAST_DAYS, now_ts, now_ts - now_ts % 3600, start, outlook(PAST_DAYS, start) if start else None)
 
 
 def save_blend(conn, lid: int, live: Live, now: datetime) -> None:
@@ -173,6 +189,7 @@ def save_blend(conn, lid: int, live: Live, now: datetime) -> None:
             "tcc = EXCLUDED.tcc, rain_prob = EXCLUDED.rain_prob, confidence = EXCLUDED.confidence, t_spread = EXCLUDED.t_spread, n_models = EXCLUDED.n_models",
             rows,
         )
+        # Tabel ini menyimpan nilai SEHARI PENUH, juga untuk hari ini, supaya bisa dicocokkan dengan kejadian harian.
         for d in range(live.today_index, len(g.days)):
             if not np.isfinite(b.pd[d]):
                 continue
@@ -189,9 +206,39 @@ def save_blend(conn, lid: int, live: Live, now: datetime) -> None:
 
 def _day_range(t_row: np.ndarray) -> tuple[float | None, float | None]:
     ok = np.isfinite(t_row)
-    if ok.sum() < 12:
+    if ok.sum() < (t_row.size + 1) // 2:        # minimal separuh jamnya
         return None, None
     return float(t_row[ok].min()), float(t_row[ok].max())
+
+
+@dataclass
+class DayView:
+    """Angka satu hari seperti yang ditampilkan: sehari penuh, atau untuk hari ini hanya blok yang belum berakhir."""
+    start: int                      # awal rentang (epoch detik)
+    end: int
+    p: float                        # NaN bila jam atau modelnya terlalu sedikit
+    precip: float
+    conf: float
+    agree: float
+    n_vote: int
+    t: np.ndarray                   # suhu per jam di dalam rentang
+    times: np.ndarray
+
+    @property
+    def partial(self) -> bool:
+        return self.end - self.start < 86400
+
+
+def day_view(live: Live, d: int) -> DayView:
+    g, b = live.grid, live.blend
+    rest = live.rest if d == live.today_index else None
+    first, row = (live.start_block, rest) if rest else (0, DayOutlook(b.pd[d:], b.precipd[d:], b.agree_d[d:], b.n_vote_d[d:], b.confd[d:]))
+    p, precip, conf, agree, n_vote = float(row.p[0]), float(row.precip[0]), float(row.conf[0]), float(row.agree[0]), int(row.n_vote[0])
+    if n_vote < blending.MIN_DAY_MODELS:
+        p = conf = precip = float("nan")
+    day_start = int(g.block_starts[d, 0])
+    return DayView(day_start + first * BLOCK_S, day_start + 86400, p, precip, conf, agree, n_vote,
+                   b.t[d, 3 * first:], g.times[d, 3 * first:])
 
 
 def short_name(loc: Location) -> str:
@@ -214,13 +261,18 @@ def _unverified_tail(plan: Plan, basis: str, n_models: int) -> str:
     return f" {reason}; angka di atas adalah rata-rata sederhana {n_models} model cuaca."
 
 
-def _daily_text(p: float, t_row: np.ndarray, times_row: np.ndarray, verified: bool) -> str:
+def _daily_text(v: DayView) -> str:
     """Frasa satu hari tanpa angka: persen dan suhu sudah ada di kolom payload yang sama."""
-    if np.isfinite(p):
-        return f"{text.rain_phrase(float(p), capped=not verified).capitalize()}."
-    ok = np.flatnonzero(np.isfinite(t_row))
-    if ok.size and ok.size < MIN_HOURS_PER_DAY:
-        return f"Peluang hujan belum tersedia: prakiraan untuk hari itu baru sampai pukul {text.clock(int(times_row[ok[-1]]))} WIB."
+    if np.isfinite(v.p):
+        phrase = text.rain_phrase(v.p, single_block=v.end - v.start <= BLOCK_S)
+        return f"{'Sisa hari ini ' + phrase if v.partial else phrase.capitalize()}."
+    ok = np.flatnonzero(np.isfinite(v.t))
+    if ok.size and ok.size < min_hours(v.t.size):
+        if ok[-1] < v.t.size - 1:
+            return f"Peluang hujan belum tersedia: prakiraan untuk hari itu baru sampai pukul {text.clock(int(v.times[ok[-1]]))} WIB."
+        return "Peluang hujan belum tersedia: prakiraan untuk sebagian jamnya tidak ada."
+    if ok.size and v.n_vote < blending.MIN_DAY_MODELS:
+        return f"Peluang hujan belum tersedia: kurang dari {blending.MIN_DAY_MODELS} model punya prakiraan yang lengkap."
     return "Peluang hujan belum tersedia."
 
 
@@ -271,7 +323,6 @@ def _weights(params: Params) -> dict:
 def forecast_data(loc: Location, plan: Plan, live: Live, now: datetime, observed_now: dict | None = None) -> dict:
     g, b = live.grid, live.blend
     today = now.astimezone(WIB).date()
-    verified = live.params.basis == "verified"
     rated = plan.coverage != NONE      # tanpa verifikasi, keyakinan tidak dinyatakan sama sekali
     times = g.times.ravel()
     end_ts = live.hour_ts + HORIZON_H * 3600
@@ -298,16 +349,15 @@ def forecast_data(loc: Location, plan: Plan, live: Live, now: datetime, observed
 
     daily = []
     for d in range(live.today_index, len(g.days)):
-        tmin, tmax = _day_range(b.t[d])
-        p = b.pd[d]
-        if not np.isfinite(p) and tmin is None:
+        v = day_view(live, d)
+        tmin, tmax = _day_range(v.t)
+        if not np.isfinite(v.p) and tmin is None:
             continue
-        start = int(g.times[d, 0]) - 3600
-        confd = b.confd[d] if rated else None
+        confd = v.conf if rated else None
         daily.append({
-            "date": g.days[d].isoformat(), "from": start, "to": start + 86400, "t_min": val(tmin, 1), "t_max": val(tmax, 1),
-            "precip": val(b.precipd[d], 1), "rain_prob": val(p), "confidence": val(confd),
-            "confidence_label": confidence_label(confd), "text": _daily_text(p, b.t[d], g.times[d], verified),
+            "date": g.days[d].isoformat(), "from": v.start, "to": v.end, "t_min": val(tmin, 1), "t_max": val(tmax, 1),
+            "precip": val(v.precip, 1), "rain_prob": val(v.p), "confidence": val(confd),
+            "confidence_label": confidence_label(confd), "text": _daily_text(v),
         })
 
     return {
@@ -323,39 +373,46 @@ def _confidence(values: np.ndarray, rated: bool) -> list:
 def _summary(loc: Location, plan: Plan, live: Live, today: date) -> dict:
     g, b = live.grid, live.blend
     d = live.today_index
-    local_hour = datetime.fromtimestamp(live.now_ts, WIB).hour
-    if local_hour >= 20 or not np.isfinite(b.pd[d]):
+    v = day_view(live, d)
+    missing = ""
+    if datetime.fromtimestamp(live.now_ts, WIB).hour >= HEADLINE_TOMORROW_H:
         d += 1
+    elif not np.isfinite(v.p):
+        # Pindah ke besok tanpa menyebut sebabnya akan terbaca seolah-olah hari ini tidak ada yang perlu dikabarkan.
+        missing = f"Peluang hujan untuk {'sisa ' if v.partial else ''}hari ini di {short_name(loc)} belum tersedia. "
+        d += 1
+    if d != live.today_index and d < len(g.days):
+        v = day_view(live, d)
     sources = [c for c, w in zip([*live.params.models, "bmkg"], live.params.w_rd) if w > 0]
-    if d >= len(g.days) or not np.isfinite(b.pd[d]):
+    if d >= len(g.days) or not np.isfinite(v.p):
         return {"text": "Data prakiraan belum cukup untuk menarik kesimpulan.", "confidence": None, "confidence_label": None,
                 "confidence_status": blending.CONFIDENCE_STATUS, "period_from": live.now_ts, "period_to": live.now_ts, "sources": sources, "bmkg_text": None}
-    p = float(b.pd[d])
     basis = live.params.basis
-    start = int(g.times[d, 0]) - 3600
-    period_from = max(start, live.hour_ts)
-    sentence = f"{text.day_word(g.days[d], today)} di {short_name(loc)} {text.rain_phrase(p, capped=basis != 'verified')} ({text.percent(p)})"
+    word = "Sisa hari ini" if v.partial else text.day_word(g.days[d], today)
+    sentence = f"{missing}{word} di {short_name(loc)} {text.rain_phrase(v.p)} ({text.percent(v.p)})"
     starts = g.block_starts[d]
-    open_blocks = np.flatnonzero((starts + 10800 > live.now_ts) & np.isfinite(b.p3[d]))
+    open_blocks = np.flatnonzero((starts >= v.start) & np.isfinite(b.p3[d]))
     peak = None
-    if open_blocks.size:
+    # Jamnya tidak disebut bila kalimatnya sendiri berkata kemungkinan besar tidak hujan. Itu bisa terjadi pada bobot rata,
+    # karena ambang takaran per blok lebih rendah daripada ambang harian.
+    if open_blocks.size and text.rain_phrase(v.p) != text.RAIN_PHRASES[-1][1]:
         j = int(open_blocks[np.argmax(b.p3[d][open_blocks])])
         if b.p3[d, j] >= 0.4:
             peak = j
             sentence += f", paling mungkin pukul {text.clock_range(int(starts[j]), int(starts[j]) + 10800)}"
-    tmin, tmax = _day_range(b.t[d])
+    tmin, tmax = _day_range(v.t)
     if tmin is not None:
         sentence += f"; suhu {text.temp_range(tmin, tmax)}"
     sentence += "."
     # Kalimat hanya menyebut hitungan model. Label keyakinan dikirim terpisah karena berasal dari rumus lain
     # dan masih eksperimental; menyandingkannya di sini membuatnya terbaca sebagai fakta.
-    n = int(b.n_vote_d[d])
+    n = v.n_vote
     if n:
-        sentence += " " + _model_count(round(float(b.agree_d[d]) * n), n)
+        sentence += " " + _model_count(round(v.agree * n), n)
     sentence += _unverified_tail(plan, basis, n or len(sources))
 
     bmkg_text = None
-    descs = [(int(starts[j]), g.wx3[d][j], g.cat3[d, j]) for j in range(8) if g.wx3[d][j] and starts[j] + 10800 > live.now_ts]
+    descs = [(int(starts[j]), g.wx3[d][j], g.cat3[d, j]) for j in range(8) if g.wx3[d][j] and starts[j] >= v.start]
     if descs:
         rainy = [x for x in descs if x[2] == 1]
         if peak is not None and g.wx3[d][peak]:
@@ -364,11 +421,11 @@ def _summary(loc: Location, plan: Plan, live: Live, today: date) -> dict:
             bmkg_text = f"BMKG: {rainy[0][1]} pukul {text.clock_range(rainy[0][0], rainy[0][0] + 10800)}"
         else:
             names = [x[1] for x in descs]
-            bmkg_text = f"BMKG: {max(set(names), key=names.count)}"
-    confd = b.confd[d] if plan.coverage != NONE else None
+            bmkg_text = f"BMKG: {max(dict.fromkeys(names), key=names.count)}"      # seri: yang lebih dulu menurut waktu
+    confd = v.conf if plan.coverage != NONE else None
     return {"text": sentence, "confidence": val(confd), "confidence_label": confidence_label(confd),
-            "confidence_status": blending.CONFIDENCE_STATUS, "period_from": period_from,
-            "period_to": start + 86400, "sources": sources, "bmkg_text": bmkg_text}
+            "confidence_status": blending.CONFIDENCE_STATUS, "period_from": v.start,
+            "period_to": v.end, "sources": sources, "bmkg_text": bmkg_text}
 
 
 def _load_obs(conn, station: str | None, t0: int, t1: int) -> list[tuple]:
@@ -376,10 +433,10 @@ def _load_obs(conn, station: str | None, t0: int, t1: int) -> list[tuple]:
         return []
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT observed_at, t, rain, rh, ws, wd FROM observations WHERE station = %s AND observed_at >= %s AND observed_at <= %s ORDER BY observed_at",
+            "SELECT observed_at, t, rain, raw_wx, rh, ws, wd FROM observations WHERE station = %s AND observed_at >= %s AND observed_at <= %s ORDER BY observed_at",
             (station, datetime.fromtimestamp(t0, UTC), datetime.fromtimestamp(t1, UTC)),
         )
-        return [(int(ts.timestamp()), t, rain, rh, ws, wd) for ts, t, rain, rh, ws, wd in cur.fetchall()]
+        return [(int(ts.timestamp()), t, observed_rain(stored, raw_wx), rh, ws, wd) for ts, t, stored, raw_wx, rh, ws, wd in cur.fetchall()]
 
 
 def compare_data(conn, loc: Location, plan: Plan, live: Live, labels: dict[str, str]) -> dict:
@@ -411,8 +468,8 @@ def compare_data(conn, loc: Location, plan: Plan, live: Live, labels: dict[str, 
             "ws": lst(X["ws"][m]), "wd": lst(X["wd"][m], 0), "tcc": lst(X["tcc"][m], 0), "rain": none_bits,
         })
 
-    # BMKG: nilai tiap 3 jam langsung dari tabel (tidak lewat kisi model)
-    bmkg = _official_series(conn, loc, axis)
+    # BMKG: satu entri per blok 3 jam, entri yang sama dengan kategori dan deskripsi di blocks_3h
+    bmkg = _official_series(g, axis) if loc.adm4 else None
     if bmkg is not None:
         series.append({"id": "bmkg", "label": labels["bmkg"], "role": "official", "in_blend": "bmkg" in _weights(live.params)["rain"], **bmkg})
 
@@ -469,31 +526,20 @@ def compare_data(conn, loc: Location, plan: Plan, live: Live, labels: dict[str, 
     }
 
 
-def _official_series(conn, loc: Location, axis: np.ndarray) -> dict | None:
-    if not loc.adm4:
-        return None
+def _official_series(g: Grid, axis: np.ndarray) -> dict | None:
     n = axis.size
     pos = {int(t): i for i, t in enumerate(axis)}
-    cols = {k: [None] * n for k in ("t", "rh", "precip", "ws", "wd", "tcc", "rain")}
-    issued = None
-    with conn.cursor() as cur:
-        cur.execute(
-            "SELECT DISTINCT ON (v.valid_at) v.valid_at, v.t, v.rh, v.precip, v.ws, v.wd, v.tcc, v.rain, r.issued_at FROM forecast_values v "
-            "JOIN sources s ON s.id = v.source_id JOIN locations l ON l.id = v.location_id LEFT JOIN forecast_runs r ON r.id = v.run_id "
-            "WHERE s.code = 'bmkg' AND l.code = %s AND v.valid_at >= %s AND v.valid_at <= %s ORDER BY v.valid_at, v.lead_bucket",
-            (loc.code, datetime.fromtimestamp(int(axis[0]), UTC), datetime.fromtimestamp(int(axis[-1]), UTC)),
-        )
-        for valid_at, t, rh, precip, ws, wd, tcc, rain, run_issued in cur:
-            i = pos.get(int(valid_at.timestamp()))
-            if i is None:
-                continue
-            for key, value in (("t", t), ("rh", rh), ("precip", precip), ("ws", ws), ("wd", wd), ("tcc", tcc), ("rain", rain)):
-                cols[key][i] = None if value is None else (int(value) if key == "rain" else round(float(value), 1))
-            if run_issued and (issued is None or run_issued > issued):
-                issued = run_issued
-    if all(v is None for v in cols["t"]) and all(v is None for v in cols["rain"]):
-        return None
-    return {"issued_at": int(issued.timestamp()) if issued else None, **cols}
+    cols: dict[str, list] = {k: [None] * n for k in ("t", "rh", "precip", "ws", "wd", "tcc", "rain")}
+    issued = []
+    for entry in g.official.values():
+        i = pos.get(int(entry.valid_at.timestamp()))
+        if i is None:
+            continue
+        cols["rain"][i] = entry.rain
+        for key, value in entry.values.items():
+            cols[key][i] = None if value is None else round(float(value), 1)
+        issued.append(int(entry.issued_at.timestamp()))
+    return {"issued_at": max(issued), **cols} if issued else None
 
 
 def _station_phrase(plan: Plan) -> str:
@@ -514,7 +560,8 @@ def _no_verification_note(loc: Location, plan: Plan, settings: Settings) -> str:
 
 
 def scores_data(loc: Location, settings: Settings, plan: Plan, verif: dict[int, Verif] | None, basis: str,
-                labels: dict[str, str], roles: dict[str, str]) -> dict:
+                labels: dict[str, str], roles: dict[str, str], dropped: frozenset[str] = frozenset()) -> dict:
+    """Skor tiap sumber. Bobotnya bobot yang sedang dipakai: model yang dikeluarkan karena terlalu lama berbobot 0."""
     station = plan.station if plan.coverage == OBSERVED else None
     if basis == "none" or not verif or not verif[1].grid.days:
         return {"location_id": loc.code, "station": station, "basis": "none", "window_days": blending.WINDOW_DAYS,
@@ -525,8 +572,9 @@ def scores_data(loc: Location, settings: Settings, plan: Plan, verif: dict[int, 
     buckets = []
     for bucket, (lead, label) in LEADS.items():
         v = verif[bucket]
-        w_t = dict(zip(v.params.models, v.params.w_t))
-        w_r = dict(zip([*v.params.models, "bmkg"], v.params.w_rd))
+        params = freshness.without(v.params, dropped)
+        w_t = dict(zip(params.models, params.w_t))
+        w_r = dict(zip([*params.models, "bmkg"], params.w_rd))
         rows = []
         for code, row in v.rows.items():
             wt, wr = w_t.get(code), w_r.get(code)
@@ -601,8 +649,8 @@ def history_data(loc: Location, settings: Settings, plan: Plan, verif: dict[int,
     cand_c = [(rows[m]["rain_csi_daily"], m) for m in models if rows[m]["rain_csi_daily"] is not None]
     To, Od = v.truth.To[sl], v.truth.Od[sl]
     blend_t, pd, confd = v.hind.blend.t[sl], v.hind.blend.pd[sl], v.hind.blend.confd[sl]
-    mae_blend = _nanmean(np.abs(blend_t - To), axis=1)
-    mae_best = _nanmean(np.abs(v.grid.T[models.index(best_t), sl] - To), axis=1) if best_t else np.full(len(To), np.nan)
+    mae_blend = bm.nanmean(np.abs(blend_t - To), axis=1)
+    mae_best = bm.nanmean(np.abs(v.grid.T[models.index(best_t), sl] - To), axis=1) if best_t else np.full(len(To), np.nan)
     days = []
     for i, day in enumerate(v.grid.days[sl]):
         ok = np.isfinite(To[i])
@@ -721,7 +769,8 @@ def ai_context_data(loc: Location, settings: Settings, plan: Plan, forecast: dic
         if day["rain_prob"] is not None:
             temp = "" if day["t_min"] is None else f", {text.temp_range(day['t_min'], day['t_max'])}"
             conf = f", keyakinan {day['confidence_label']}{experimental}" if day["confidence_label"] else ""
-            chips.append({"label": f"Prakiraan {text.short_date(date.fromisoformat(day['date']))}",
+            since = f" mulai pukul {text.clock(day['from'])} WIB" if day["to"] - day["from"] < 86400 else ""
+            chips.append({"label": f"Prakiraan {text.short_date(date.fromisoformat(day['date']))}{since}",
                           "value": f"hujan {text.percent(day['rain_prob'])}{temp}{conf}"})
     w = forecast["weights"]
     if w["rain"]:
@@ -778,12 +827,19 @@ def insights_data(conn, lid: int, code: str, limit: int = 50) -> dict:
 
 
 def alerts_data(conn, now: datetime) -> dict:
+    """Peringatan yang masih aktif. Kapan umpannya terakhir terbaca lengkap ada di health.sources ('bmkg_alerts')."""
     with conn.cursor() as cur:
+        # Cancel dan Update dibaca dari CAP mentah, jadi hasilnya sama walau pembatalan tersimpan lebih dulu.
+        cur.execute("SELECT raw FROM alerts WHERE fetched_at > %s AND raw LIKE %s", (now - timedelta(days=7), "%references>%"))
+        ended = bmkg_alerts.ended_references([bmkg_alerts.read_header(raw) for (raw,) in cur.fetchall()])
         cur.execute(
-            "SELECT cap_id, event, headline, description, severity, urgency, onset, expires, area, polygons, source_url FROM alerts "
-            "WHERE expires IS NULL OR expires > %s ORDER BY onset DESC NULLS LAST LIMIT 50", (now,))
+            "SELECT cap_id, event, headline, description, severity, urgency, onset, expires, area, polygons, source_url, raw, fetched_at "
+            "FROM alerts WHERE (expires IS NULL AND fetched_at > %s) OR expires > %s ORDER BY onset DESC NULLS LAST LIMIT 50",
+            (now - timedelta(days=7), now))
         out = []
-        for cap_id, event, headline, desc, sev, urg, onset, expires, area, polygons, url in cur.fetchall():
+        for cap_id, event, headline, desc, sev, urg, onset, expires, area, polygons, url, raw, fetched_at in cur.fetchall():
+            if not bmkg_alerts.is_active(bmkg_alerts.read_header(raw), onset, expires, fetched_at, ended, now):
+                continue
             if desc and len(desc) > 600:
                 desc = desc[:600].rsplit(" ", 1)[0] + " …"
             out.append({"id": cap_id, "event": event or "", "headline": headline or "", "description": desc, "severity": sev, "urgency": urg,
@@ -828,7 +884,7 @@ def build(conn: psycopg.Connection, settings: Settings, now: datetime | None = N
     resolved = resolve_settings(settings)
     plans = resolved.plans
     _warn_config(settings, plans)
-    result: dict = {"payloads": 0, "errors": {}}
+    result: dict = {"payloads": 0, "forecasts": 0, "errors": {}}      # forecasts = lokasi yang prakiraannya berisi dan tersimpan
 
     verifs: dict[str, dict[int, Verif]] = {}
     for loc in settings.locations:
@@ -845,11 +901,14 @@ def build(conn: psycopg.Connection, settings: Settings, now: datetime | None = N
             log.exception("verifikasi %s gagal", loc.code)
 
     with conn.cursor() as cur:
-        cur.execute("SELECT s.code, max(r.issued_at) FROM forecast_runs r JOIN sources s ON s.id = r.source_id GROUP BY 1")
-        issued = dict(cur.fetchall())
+        cur.execute("SELECT DISTINCT ON (s.code) s.code, r.issued_at, r.issued_est FROM forecast_runs r "
+                    "JOIN sources s ON s.id = r.source_id ORDER BY s.code, r.issued_at DESC")
+        runs = {code: freshness.Run(at, est) for code, at, est in cur.fetchall()}
+        issued = {code: run.issued for code, run in runs.items()}
         cur.execute("SELECT EXISTS (SELECT 1 FROM forecast_values WHERE valid_at > %s)", (now,))
         has_data = cur.fetchone()[0]
-    health = build_health(conn, now, has_data, {**labels, **{f"metar:{s.icao}": s.status_label for s in settings.stations}})
+    models = freshness.screen(settings.models, runs, now)
+    health = build_health(conn, now, has_data, {**labels, **{f"metar:{s.icao}": s.status_label for s in settings.stations}}, models)
 
     points, map_times, map_now = [], [], 0
     for loc in settings.locations:
@@ -858,14 +917,14 @@ def build(conn: psycopg.Connection, settings: Settings, now: datetime | None = N
             plan = plans[loc.code]
             verif = verifs.get(plan.donor) if plan.donor else None
             basis, p1, p2 = choose_params(plan, verif, list(model_ids))
-            live = live_blend(conn, lid, model_ids, bmkg_id, p1, p2, now)
+            live = live_blend(conn, lid, model_ids, bmkg_id, p1, p2, now, models.dropped)
             live.grid.issued = issued
             save_blend(conn, lid, live, now)
 
             observed = plan.station if plan.coverage == OBSERVED else None
             latest = observed_now_data(_load_obs(conn, observed, live.now_ts - OBSERVED_NOW_MAX_AGE_S, live.now_ts), observed, live.now_ts)
             forecast = forecast_data(loc, plan, live, now, latest)
-            scores = scores_data(loc, settings, plan, verif, basis, labels, roles)
+            scores = scores_data(loc, settings, plan, verif, basis, labels, roles, models.dropped)
             save_insight(conn, lid, forecast)
             for kind, data in (
                 ("forecast", forecast),
@@ -878,6 +937,7 @@ def build(conn: psycopg.Connection, settings: Settings, now: datetime | None = N
                 write_payload(conn, settings.data_dir, envelope(kind, loc.code, data, health, now))
                 result["payloads"] += 1
             conn.commit()
+            result["forecasts"] += bool(forecast["hourly"]["times"])
 
             times = live.grid.times.ravel()
             idx = np.flatnonzero((times >= live.hour_ts) & (times <= live.hour_ts + HORIZON_H * 3600))

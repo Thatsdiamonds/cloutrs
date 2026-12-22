@@ -21,6 +21,11 @@ class FetchError(Exception):
         return f"HTTP {self.status}" if self.status else str(self)[:120]
 
 
+def reason(exc: Exception) -> str:
+    """Sebab kegagalan dalam satu baris pendek, untuk status sumber dan log."""
+    return exc.short() if isinstance(exc, FetchError) else f"{type(exc).__name__}: {exc}"[:160]
+
+
 class Fetcher:
     def __init__(self, user_agent: str, min_interval: dict[str, float] | None = None):
         self._client = httpx.Client(

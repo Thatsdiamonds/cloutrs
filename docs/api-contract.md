@@ -57,11 +57,32 @@ interface SourceHealth {
   state: 'ok' | 'stale' | 'error' | 'disabled';
   last_success_at: number | null;
   last_attempt_at: number | null;
-  detail: string | null;      // mis. 'HTTP 403'
+  detail: string | null;      // sebab siap tampil bila state bukan 'ok', mis. 'HTTP 403' (lihat di bawah)
 }
 
 interface Attribution { name: string; url: string; note: string | null }
 ```
+
+**Kapan sebuah sumber `ok`.** Tiga syarat, semuanya harus terpenuhi saat payload dibuat:
+
+| Syarat | Batas | `detail` bila gagal |
+|---|---|---|
+| Pengambilan terakhir berhasil | – | sebab dari sumbernya, mis. `HTTP 503` |
+| Sukses terakhir (`last_success_at`) belum lama | 3 jam untuk prakiraan dan stasiun; 90 menit untuk `bmkg_alerts` | `pengambilan terakhir yang berhasil 5 jam lalu` |
+| Khusus model cuaca: prakiraannya sendiri tidak macet | dibuat ≤ 24 jam lalu (`[model_age]` di `config/clout.toml`) | `prakiraan terakhirnya dibuat 30 jam lalu` |
+
+Selain itu `stale`, atau `error` bila sukses terakhirnya lebih dari 12 jam lalu atau belum pernah ada. Pada syarat ketiga
+`last_success_at` tetap baru, karena server penyedia masih menjawab; yang lama adalah isinya. Model yang prakiraannya
+lebih dari 48 jam dikeluarkan dari gabungan selama minimal 2 model lain tersisa: `detail` diakhiri `, jadi tidak ikut gabungan`,
+bobotnya hilang dari `weights`, `summary.sources` tidak memuatnya, dan di `compare` serta `scores` barisnya tetap ada dengan
+`in_blend: false` (di `scores` juga `weight_t` dan `weight_rain` 0).
+
+Bila pengambilannya gagal dan prakiraan yang tersimpan juga sudah terlalu lama, `detail` memuat kedua sebabnya, dipisah titik
+koma: `HTTP 503; prakiraan terakhirnya dibuat 50 jam lalu, jadi tidak ikut gabungan`.
+
+`health.sources` selalu memuat `bmkg_alerts` di setiap payload. `last_success_at`-nya adalah saat terakhir umpan peringatan
+**dan** semua peringatan baru di dalamnya terbaca. Selama `state`-nya bukan `ok`, klien tidak boleh menulis bahwa tidak ada
+peringatan; tulis "Peringatan dini BMKG belum bisa dicek sejak HH.MM" dari `last_success_at`, atau tanpa jam bila `null`.
 
 Frontend menilai basi sendiri juga: payload dianggap basi bila `now > next_update_at + 1800`.
 
@@ -219,14 +240,14 @@ interface ForecastData {
   observed_now: {                         // laporan stasiun terakhir (≤ 3 jam); null bila coverage bukan 'observed' atau laporan terlalu lama
     at: number; station: string;          // waktu laporan (epoch detik); ICAO, sama dengan location.station.icao
     t: N; rh: N; ws: N; wd: N;
-    rain: 0 | 1 | null;                   // 1 = stasiun melaporkan hujan, gerimis, atau badai petir saat itu
+    rain: 0 | 1 | null;                   // 1 = stasiun melaporkan hujan atau gerimis saat itu; guntur tanpa hujan = 0
   } | null;
   summary: {
     text: string;                         // kesimpulan siap tampil; tidak memuat label keyakinan (lihat di bawah)
     confidence: N;                        // null bila coverage 'none'
     confidence_label: ConfidenceLabel | null;   // null bila coverage 'none'
-    confidence_status: 'experimental' | 'validated';   // 'experimental' → UI wajib menandai label keyakinan
-    period_from: number;
+    confidence_status: 'experimental' | 'validated';   // 'experimental' → UI wajib menandai label keyakinan (saat ini selalu)
+    period_from: number;                  // sama dengan from/to baris daily yang dibahas kalimatnya
     period_to: number;
     sources: string[];                    // id sumber yang ikut dalam blend
     bmkg_text: string | null;             // kondisi BMKG untuk periode yang sama, bila ada
@@ -234,7 +255,7 @@ interface ForecastData {
   hourly: {
     times: number[];
     t: N[]; rh: N[]; precip: N[]; ws: N[]; wd: N[]; tcc: N[];
-    rain_prob: N[];                       // peluang >= 0,5 mm pada blok 3 jam yang memuat jam ini
+    rain_prob: N[];                       // peluang hujan pada blok 3 jam yang memuat jam ini (lihat "Arti peluang hujan")
     confidence: N[];
     t_spread: N[];                        // simpangan baku antarmodel setelah koreksi bias
     n_models: number[];
@@ -244,19 +265,19 @@ interface ForecastData {
     rain_prob: N[];
     precip: N[];
     confidence: N[];
-    bmkg_rain: (0 | 1 | null)[];
-    bmkg_desc: (string | null)[];
+    bmkg_rain: (0 | 1 | null)[];          // dari satu entri BMKG per blok (lihat "Entri BMKG per blok")
+    bmkg_desc: (string | null)[];         // entri yang sama dengan bmkg_rain
   };
   daily: Array<{
     date: string;                         // hari lokal WIB
-    from: number;
-    to: number;
-    t_min: N; t_max: N;
+    from: number;                         // awal rentang baris ini; untuk hari ini bisa lebih lambat dari 00.00 (lihat "Sisa hari ini")
+    to: number;                           // selalu 24.00 WIB; to - from < 86400 berarti baris ini hanya sisa hari
+    t_min: N; t_max: N;                   // semua angka di baris ini dihitung dari rentang from..to saja
     precip: N;
-    rain_prob: N;                         // peluang >= 1 mm dalam sehari
+    rain_prob: N;                         // peluang hujan kapan saja di rentang from..to (lihat "Arti peluang hujan")
     confidence: N;                        // null bila coverage 'none'
     confidence_label: ConfidenceLabel | null;
-    text: string;                         // frasa tanpa angka ('Sangat mungkin hujan.'); angkanya ada di field lain
+    text: string;                         // frasa tanpa angka ('Kemungkinan besar hujan.'); angkanya ada di field lain
   }>;
   weights: {
     basis: 'verified' | 'borrowed' | 'equal';   // 'equal' = belum ada verifikasi, bobot rata
@@ -271,8 +292,45 @@ interface ForecastData {
 **Teks buatan server.** Semua teks siap tampil memakai format id-ID: koma desimal, pembulatan setengah ke atas, jam
 `18.00`, tanggal `Sel, 22 Des`. Klien tidak perlu mengolahnya lagi.
 
-`summary.text` berbentuk: "Hari ini di Keputih hampir pasti hujan (96%), paling mungkin pukul 18.00–21.00 WIB; suhu
-25–32 °C. 6 dari 6 model memprakirakan hujan (≥ 1 mm)." Kalimat ini hanya memuat fakta yang bisa dihitung. Label
+**Arti peluang hujan.** Bila `weights.basis` bernilai `'verified'` atau `'borrowed'`, semua `rain_prob` (`hourly`,
+`blocks_3h`, `daily`, titik peta, dan `prob` di `rain_strip`) adalah peluang **hujan tercatat di stasiun**: minimal satu
+laporan hujan (RA) atau gerimis (DZ), berapa pun lebatnya, dengan atau tanpa badai. Guntur tanpa hujan dan hujan di
+sekitar bandara tidak dihitung. Ini bukan peluang "≥ 1 mm": stasiun tidak melaporkan takaran, jadi klien tidak boleh
+menempelkan ambang mm pada angka ini. Pada `'borrowed'` angkanya dikalibrasi di stasiun lokasi sumber. Pada `'equal'` tidak
+ada kalibrasi: angkanya porsi model yang memprakirakan hujan (≥ 1 mm sehari, atau ≥ 0,5 mm per blok 3 jam). Ambang mm hanya
+berlaku untuk takaran model, seperti di kalimat "k dari n model memprakirakan hujan (≥ 1 mm)". Pada semua `basis` angkanya
+dibatasi 0,02–0,98, jadi "6 dari 6 model" pada `'equal'` tampil 98%.
+
+**Harian dan per blok.** Pada `'verified'` dan `'borrowed'`, `rain_prob` di tiap baris `daily` tidak pernah di bawah peluang
+blok tertinggi dalam rentangnya, dan tidak pernah di atas jumlah peluang blok-bloknya. Pada `'equal'` tidak ada batas itu,
+karena ambang takaran harian dan per blok berbeda: angka harian bisa lebih rendah daripada angka salah satu bloknya.
+
+**Entri BMKG per blok.** BMKG mengirim satu entri per 3 jam, dan jamnya bergeser antarpengambilan. Tiap blok 3 jam memakai
+tepat satu entri: dari terbitan terbaru yang punya entri di blok itu, dipilih jam ke-1 dalam blok, lalu jam ke-2, lalu
+awal blok (untuk 12.00–15.00: 13.00, 14.00, 12.00). Entri terbitan yang lebih lama tidak pernah menimpa yang baru.
+`bmkg_rain`, `bmkg_desc`, `summary.bmkg_text`, deret dan baris `bmkg` di `compare`, serta skor BMKG semuanya memakai entri itu.
+
+**Sisa hari ini.** Baris `daily` untuk hari ini dan `summary` yang membahasnya hanya memakai blok 3 jam yang belum
+berakhir saat payload dibuat, dari awal blok itu sampai pukul 24.00 WIB. Blok yang sedang berjalan ikut dihitung utuh,
+termasuk jamnya yang sudah lewat: pada pukul 19.57 rentangnya 18.00–24.00. Sebelum pukul 03.00 rentangnya sehari penuh.
+
+- Peluang, jumlah model, `precip`, `confidence`, dan rentang suhu semuanya milik rentang itu. "Paling mungkin pukul ..."
+  selalu berada di dalamnya.
+- Suara model memakai bobot dan kalibrasi harian, dengan batas yang sama seperti hari penuh (lihat "Harian dan per blok").
+  Bila tinggal satu blok, angkanya sama dengan peluang blok itu di `blocks_3h`, kecuali pada `'equal'`.
+- Sebuah model ikut dihitung bila jam kosongnya di rentang itu paling banyak 2 (sehari penuh), 1 (12–21 jam), atau 0
+  (9 jam ke bawah). Bila yang ikut kurang dari 2 model, `rain_prob`, `precip`, dan `confidence` bernilai `null` dan `text`
+  menyebut sebabnya. Syarat 2 model berlaku untuk semua baris `daily`.
+- Mulai pukul 20.00 `summary` membahas besok (sehari penuh); baris hari ini tetap dikirim sampai tengah malam. Bila peluang
+  hari ini tidak tersedia sebelum pukul 20.00, kalimatnya mengatakan itu dulu, lalu membahas besok, dan `period_from` /
+  `period_to` mengikuti besok.
+- `confidence_label` pada sisa hari memakai rumus yang sama dengan hari penuh. Ketepatan label hanya pernah diukur untuk hari
+  penuh, sehari dan dua hari sebelumnya, dan belum tervalidasi di sana pun.
+
+`summary.text` berbentuk: "Hari ini di Keputih kemungkinan besar hujan (86%), paling mungkin pukul 18.00–21.00 WIB; suhu
+25–32 °C. 6 dari 6 model memprakirakan hujan (≥ 1 mm)." Begitu sebagian hari sudah lewat, awalannya menjadi "Sisa hari
+ini di Keputih ...". Bagian "paling mungkin pukul ..." hanya ada bila peluang blok itu ≥ 40% dan frasanya bukan
+"kemungkinan besar tidak hujan". Kalimat ini hanya memuat fakta yang bisa dihitung. Label
 keyakinan tidak ikut karena berasal dari rumus lain dan masih eksperimental; klien menampilkannya terpisah dari
 `confidence_label` dengan tanda eksperimental. Bila `weights.basis` bernilai `'equal'`, kalimat ditutup dengan
 keterangan bahwa angkanya rata-rata sederhana N model cuaca (dan, pada coverage `none`, bahwa verifikasi tidak
@@ -280,24 +338,23 @@ tersedia di lokasi itu).
 
 Frasa peluang hujan **harian** mengikuti persen yang sudah dibulatkan:
 
-| Persen | Frasa | Benar-benar hujan (di luar sampel) |
-|---|---|---|
-| ≥ 95 | hampir pasti hujan | 93% dari 30 hari |
-| 80–94 | sangat mungkin hujan | 85% dari 96 hari |
-| 60–79 | kemungkinan besar hujan | 79% dari 56 hari |
-| 20–59 | bisa hujan, bisa tidak | 50% dari 32 hari |
-| 5–19 | lebih mungkin tidak hujan | 32% dari 22 hari |
-| < 5 | sangat mungkin tidak hujan | 6% dari 16 hari |
+| Persen | Frasa | Hujan tercatat (di luar sampel) | Selang 95% |
+|---|---|---|---|
+| ≥ 60 | kemungkinan besar hujan | 80% dari 357 kasus | 74–84% |
+| 20–59 | bisa hujan, bisa tidak | 44% dari 84 kasus | 28–59% |
+| < 20 | kemungkinan besar tidak hujan | 14% dari 59 kasus | 6–23% |
 
-Skalanya sengaja tidak simetris karena peluang harian yang rendah terbukti meremehkan hujan (4 stasiun, 63 hari uji,
-prakiraan sehari sebelumnya; sampel di kelompok bawah masih kecil). Bila `weights.basis` bukan `'verified'`, frasa
-terkuat di kedua ujung tidak dipakai: paling jauh "sangat mungkin hujan" dan "lebih mungkin tidak hujan".
+Diukur di 4 stasiun dengan prakiraan satu dan dua hari sebelumnya. Hanya tiga frasa, karena hanya tiga kelompok yang
+frekuensinya terbukti berbeda. Tidak ada frasa "hampir pasti": peluang ≥ 95% jarang terjadi (12 kasus) dan hujan
+tercatat hanya pada 58% di antaranya. Frasa yang sama dipakai untuk semua `weights.basis`; pada parameter pinjaman dan rata-rata
+sederhana frekuensinya di keempat stasiun itu mirip (berurutan dari atas: 78%, 46%, 18% dan 79%, 42%, 15%).
 
-Skala ini **tidak berlaku untuk blok 3 jam**. Peluang per blok di atas 40% hanya terjadi sekitar 40% dari waktu, jadi
+Skala ini **tidak berlaku untuk blok 3 jam**. Dari blok berpeluang 40% ke atas, hujan tercatat hanya pada sekitar sepertiganya, jadi
 klien menampilkan angkanya saja, atau paling jauh "mungkin hujan"; jangan "kemungkinan besar" untuk jam tertentu.
 
-`daily[].text` yang tidak punya peluang menyebut sebabnya, misalnya "Peluang hujan belum tersedia: prakiraan untuk
-hari itu baru sampai pukul 12.00 WIB."
+`daily[].text` untuk sisa hari berbentuk "Sisa hari ini bisa hujan, bisa tidak." Bila rentangnya tinggal satu blok 3 jam,
+frasanya paling jauh "bisa hujan, bisa tidak". `daily[].text` yang tidak punya peluang menyebut sebabnya, misalnya
+"Peluang hujan belum tersedia: prakiraan untuk hari itu baru sampai pukul 12.00 WIB."
 
 ### 3.4 `compare`
 
@@ -327,11 +384,11 @@ interface CompareSeries {
   issued_at: number | null;
   in_blend: boolean;
   t: N[]; rh: N[]; precip: N[]; ws: N[]; wd: N[]; tcc: N[];
-  rain: (0 | 1 | null)[];                 // kategori hujan (BMKG, observasi); null untuk model
+  rain: (0 | 1 | null)[];                 // kategori hujan (BMKG, observasi: hujan atau gerimis tercatat); null untuk model
 }
 ```
 
-BMKG hanya terisi tiap 3 jam (sisanya `null`), observasi hanya di masa lalu, model terisi tiap jam.
+BMKG hanya terisi satu jam per blok 3 jam, yaitu entri terpilih blok itu (sisanya `null`), observasi hanya di masa lalu, model terisi tiap jam.
 Observasi membawa `t`, `rh`, `ws`, `wd`, dan `rain`; `precip` dan `tcc`-nya selalu `null`.
 Deret `obs` hanya ada bila coverage `observed`: bacaan stasiun yang jauh tidak dipinjam untuk lokasi lain.
 
@@ -348,7 +405,7 @@ interface ScoresData {
   window_days: number;
   window_from: string | null;             // date; null bila basis 'none'
   window_to: string | null;
-  rain_base_rate: N;                      // porsi hari hujan dalam jendela
+  rain_base_rate: N;                      // porsi hari dengan hujan tercatat di stasiun, dalam jendela
   buckets: Array<{
     lead: 'd0' | 'd1' | 'd2';
     label: string;                        // 'Beberapa jam sebelumnya' | 'Sehari sebelumnya' | 'Dua hari sebelumnya'
@@ -370,6 +427,9 @@ interface ScoreRow {
   weight_t: N; weight_rain: N;
 }
 ```
+
+Baris `climatology` memakai porsi hari hujan dan porsi hujan tiap blok 3 jam menurut jamnya, dari jendela latih yang sama
+dengan Gabungan Clout; `rain_brier_3h`-nya karena itu sudah tahu kapan biasanya hujan.
 
 ### 3.6 `history`
 
@@ -397,7 +457,7 @@ interface HistoryData {
     t_obs_min: N; t_obs_max: N;
     t_blend_mae: N;
     t_best_single_mae: N;
-    rain_obs: 0 | 1 | null;
+    rain_obs: 0 | 1 | null;               // 1 = hujan atau gerimis tercatat di stasiun pada hari itu
     rain_prob: N;
     outcome: 'hit' | 'miss' | 'false_alarm' | 'correct_negative' | null;
     confidence_label: ConfidenceLabel | null;
@@ -428,6 +488,11 @@ interface AlertsData {
 }
 ```
 
+Isinya hanya peringatan yang masih aktif saat payload dibuat. Pesan pembatalan (CAP `Cancel`) tidak pernah tampil dan
+mengakhiri peringatan yang dirujuknya; pembaruan (`Update`) menggantikan yang dirujuknya. Peringatan tanpa waktu berakhir
+(`expires: null`) dikirim paling lama 6 jam sejak mulai berlaku. Daftar kosong belum berarti aman: periksa dulu
+`bmkg_alerts` di `health.sources` (bagian 2).
+
 ### 3.8 `insights`
 
 ```ts
@@ -451,6 +516,9 @@ interface AiContextData {
   configured: boolean;                    // false → UI menonaktifkan input, tetap menampilkan chip
   chips: Array<{ label: string; value: string }>;   // data yang akan dikirim ke AI
 }
+// Chip "Periode" adalah rentang yang dibahas chip "Kesimpulan". Chip prakiraan hari ini menyebut awal rentangnya bila
+// sebagian hari sudah lewat: "Prakiraan Sel, 22 Des mulai pukul 18.00 WIB". Selain chip, konteks yang dikirim ke AI
+// memuat jam sekarang, umur prakiraan, dan status sumber data.
 
 // POST /v1/ai/ask
 interface AiAskRequest {

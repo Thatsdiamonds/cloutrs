@@ -4,9 +4,17 @@ Konvensi: sumbu pertama = model (M). NaN berarti "tidak ada data" dan selalu dia
 """
 from __future__ import annotations
 
+import warnings
 from itertools import pairwise
 
 import numpy as np
+
+
+def nanmean(a: np.ndarray, axis: int | None = None):
+    """np.nanmean yang diam (NaN) bila tidak ada satu nilai pun."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return np.nanmean(a, axis=axis)
 
 
 def wmean(x: np.ndarray, w: np.ndarray) -> np.ndarray:
@@ -86,6 +94,15 @@ def brier(prob: np.ndarray, obs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def base_rate(obs: np.ndarray) -> float:
     ok = np.isfinite(obs)
     return float(obs[ok].mean()) if ok.any() else float("nan")
+
+
+def block_climatology(obs: np.ndarray, shrink: float = 5.0) -> np.ndarray:
+    """(D, 8) → (8,): porsi hujan tiap blok jam, disusutkan ke porsi semua blok bila sampelnya sedikit.
+
+    Hujan di sini punya siklus harian yang kuat, jadi satu angka untuk semua jam terlalu mudah dikalahkan.
+    """
+    ok = np.isfinite(obs)
+    return (np.where(ok, obs, 0.0).sum(axis=0) + shrink * base_rate(obs)) / (ok.sum(axis=0) + shrink)
 
 
 def skill_weights(bs: np.ndarray, n: np.ndarray, rate: float, min_n: int, floor: float = 0.05) -> np.ndarray:

@@ -16,17 +16,15 @@ MONTHS = ("Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", 
 COMPASS = ("U", "TL", "T", "TG", "S", "BD", "B", "BL")     # utara, timur laut, timur, tenggara, selatan, barat daya, barat, barat laut
 
 # Batas bawah tiap frasa peluang hujan HARIAN, dalam persen yang sudah dibulatkan (angka yang juga tampil di kalimat).
-# Sengaja tidak simetris: di luar sampel, hari berpeluang 5–19% tetap hujan sekitar sepertiganya dan hari berpeluang
-# 20–59% sekitar separuhnya, sedangkan ujung atas cocok dengan kenyataan (≥ 95% → 93%, 80–94% → 85%).
+# Hanya tiga kelompok, karena hanya tiga yang terbukti berbeda di luar sampel (4 stasiun, lead 1–2 hari, 500 kasus):
+# hujan tercatat pada 80% kasus berpeluang ≥ 60%, 44% kasus berpeluang 20–59%, dan 14% kasus berpeluang < 20%.
+# Peluang ≥ 95% pun tidak diikuti hujan lebih sering daripada 60–94%, jadi tidak ada frasa "hampir pasti".
+# `python -m clout backtest` menghitung ulang angka-angka ini.
 RAIN_PHRASES = (
-    (95, "hampir pasti hujan"),
-    (80, "sangat mungkin hujan"),
     (60, "kemungkinan besar hujan"),
     (20, "bisa hujan, bisa tidak"),
-    (5, "lebih mungkin tidak hujan"),
-    (0, "sangat mungkin tidak hujan"),
+    (0, "kemungkinan besar tidak hujan"),
 )
-CAPPED_PERCENT = (5, 94)      # tanpa verifikasi setempat, frasa terkuat di kedua ujung tidak dipakai
 
 
 def half_up(value: float, digits: int = 0) -> Decimal:
@@ -42,21 +40,32 @@ def num(value: float, digits: int = 0) -> str:
     return f"{out:.{digits}f}".replace(".", ",")
 
 
+def signed(value: float, digits: int = 0) -> str:
+    """Selisih dengan tanda eksplisit: signed(0.0071, 3) → '+0,007'."""
+    out = num(value, digits)
+    return out if out.startswith("-") else f"+{out}"
+
+
 def percent(p: float) -> str:
     return f"{int(half_up(p * 100))}%"
 
 
-def rain_phrase(p: float, capped: bool = False) -> str:
-    """Frasa peluang hujan harian. `capped` untuk lokasi tanpa verifikasi setempat."""
+def rain_phrase(p: float, single_block: bool = False) -> str:
+    """Frasa peluang hujan harian.
+
+    `single_block`: rentangnya tinggal satu blok 3 jam. Peluang setinggi apa pun pada rentang sependek itu di luar
+    sampel hanya diikuti hujan pada sekitar sepertiga kasus, jadi frasanya paling jauh "bisa hujan, bisa tidak".
+    """
     pc = int(half_up(p * 100))
-    if capped:
-        pc = min(max(pc, CAPPED_PERCENT[0]), CAPPED_PERCENT[1])
+    if single_block:
+        pc = min(pc, 50)
     return next(phrase for floor, phrase in RAIN_PHRASES if pc >= floor)
 
 
 def temp_range(tmin: float, tmax: float) -> str:
     """Rentang suhu dari nilai satu desimal yang juga dikirim di payload, supaya teks dan kolom angka selalu sama."""
-    return f"{num(round(tmin, 1))}–{num(round(tmax, 1))} °C"
+    low, high = num(round(tmin, 1)), num(round(tmax, 1))
+    return f"{low} °C" if low == high else f"{low}–{high} °C"
 
 
 def clock(ts: int) -> str:
@@ -71,6 +80,10 @@ def clock_range(start: int, end: int) -> str:
 
 def short_date(day: date) -> str:
     return f"{DAY_SHORT[day.weekday()]}, {day.day} {MONTHS[day.month - 1]}"
+
+
+def long_date(day: date) -> str:
+    return f"{day.day} {MONTHS[day.month - 1]} {day.year}"
 
 
 def day_word(day: date, today: date) -> str:

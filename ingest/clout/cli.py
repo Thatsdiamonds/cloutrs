@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 import time
 from datetime import UTC, datetime, timedelta
@@ -12,6 +13,33 @@ from clout.config import settings
 from clout.db import connect, migrate, seed
 
 log = logging.getLogger("clout")
+
+
+def failures(ingest: dict | None = None, build: dict | None = None) -> tuple[list[str], list[str]]:
+    """(sebab siklus dianggap gagal, masalah sebagian). Hanya yang pertama membuat perintah keluar dengan kode galat."""
+    fatal, partial = [], []
+    if ingest is not None:
+        if "error" in ingest:
+            fatal.append(f"pengambilan data berhenti: {ingest['error']}")
+        elif not ingest["models"]["usable"]:
+            fatal.append("tidak satu pun model cuaca berhasil diambil")
+        for step in ("models", "bmkg", "alerts", "metar"):
+            partial += [f"{label}: {reason}" for label, reason in ingest.get(step, {}).get("problems", {}).items()]
+    if build is not None:
+        if not build["forecasts"]:
+            fatal.append("tidak ada payload prakiraan yang terbentuk")
+        partial += [f"{where}: {reason}" for where, reason in build["errors"].items()]
+    return fatal, partial
+
+
+def report(fatal: list[str], partial: list[str]) -> int:
+    """Cetak satu baris per masalah dan kembalikan kode keluar. Di GitHub Actions barisnya menjadi anotasi."""
+    actions = os.environ.get("GITHUB_ACTIONS") == "true"
+    for kind, word, lines in (("warning", "PERINGATAN", partial), ("error", "GAGAL", fatal)):
+        for line in lines:
+            line = " ".join(line.split())
+            print(f"::{kind}::{line.replace('%', '%25')}" if actions else f"{word} {line}", flush=True)
+    return 1 if fatal else 0
 
 
 def cmd_migrate(args) -> int:
@@ -31,7 +59,7 @@ def cmd_ingest(args) -> int:
     with connect(cfg) as conn:
         result = run_ingest(conn, cfg)
     print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
-    return 0
+    return report(*failures(ingest=result))
 
 
 def cmd_backfill(args) -> int:
@@ -52,11 +80,14 @@ def cmd_build(args) -> int:
     with connect(cfg) as conn:
         result = build(conn, cfg)
     print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
-    return 0
+    return report(*failures(build=result))
 
 
 def cmd_run(args) -> int:
-    """Satu siklus penuh, atau berulang tiap jam dengan --loop."""
+    """Satu siklus penuh, atau berulang tiap jam dengan --loop.
+
+    Sekali jalan: kode keluar 1 bila siklusnya gagal. Dengan --loop: kegagalan hanya dicatat, siklus berikutnya tetap jalan.
+    """
     from clout.pipeline import cycle
 
     cfg = settings()
@@ -66,17 +97,18 @@ def cmd_run(args) -> int:
             with connect(cfg) as conn:
                 result = cycle(conn, cfg)
             print(json.dumps(result, ensure_ascii=False, default=str), flush=True)
-        except Exception:
+            code = report(*failures(result["ingest"], result["build"]))
+        except Exception as exc:
             log.exception("siklus gagal")
-            if not args.loop:
-                return 1
+            code = report([f"siklus berhenti: {type(exc).__name__}: {exc}"], [])
         if not args.loop:
-            return 0
+            return code
         now = datetime.now(UTC)
         nxt = now.replace(minute=args.minute, second=0, microsecond=0)
         if nxt <= now:
             nxt += timedelta(hours=1)
-        log.info("siklus selesai dalam %.1f dtk; berikutnya %s", time.monotonic() - started, nxt.isoformat())
+        log.log(logging.ERROR if code else logging.INFO, "siklus %s dalam %.1f dtk; berikutnya %s",
+                "GAGAL" if code else "selesai", time.monotonic() - started, nxt.isoformat())
         time.sleep(max(5.0, (nxt - datetime.now(UTC)).total_seconds()))
 
 

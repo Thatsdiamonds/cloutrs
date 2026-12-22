@@ -71,6 +71,9 @@ class Source:
     tier: str = "core"
     resolution_km: float | None = None
     meta_dir: str | None = None
+    # Hanya untuk model: umur prakiraan (jam) mulai ditandai tertinggal, lalu mulai dikeluarkan dari gabungan.
+    stale_after_h: float = 24.0
+    drop_after_h: float = 48.0
 
 
 @dataclass(frozen=True)
@@ -135,7 +138,7 @@ def settings() -> Settings:
         bmkg_min_interval_s=float(cfg["bmkg"].get("min_interval_s", 1.2)),
         stations=tuple(Station(**s) for s in cfg["stations"]),
         locations=tuple(Location(**loc) for loc in cfg["locations"]),
-        sources=tuple(Source(**s) for s in cfg["sources"]),
+        sources=tuple(Source(**{**cfg.get("model_age", {}), **s}) for s in cfg["sources"]),
     )
 
 

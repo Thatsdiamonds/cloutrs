@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import csv
 import io
-import re
 from datetime import UTC, date, datetime, timedelta
 
 from clout.http import Fetcher, FetchError, archive_raw
@@ -11,18 +10,19 @@ from clout.records import Obs, bounded, num
 
 URL = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
 HOST = "mesonet.agron.iastate.edu"
-_RAIN = re.compile(r"RA|DZ|TS")
+_RAIN = {"RA", "DZ"}
 
 
 def is_rain(wxcodes: str | None) -> int:
-    """1 bila ada kode cuaca berisi RA/DZ/TS yang tidak diawali VC (sekitar) atau RE (baru saja)."""
-    if not wxcodes:
-        return 0
-    for token in wxcodes.upper().split():
+    """1 bila stasiun melaporkan hujan (RA) atau gerimis (DZ) di tempat, berapa pun lebatnya, dengan atau tanpa badai.
+
+    Bukan hujan: guntur tanpa hujan (TS), kejadian di sekitar bandara (VC…), dan hujan yang baru reda (RE…).
+    Laporan tanpa kode cuaca berarti tidak ada cuaca yang perlu dilaporkan, jadi dihitung tidak hujan.
+    """
+    for token in (wxcodes or "").upper().split():
         body = token.lstrip("+-")
-        if body.startswith(("VC", "RE")):
-            continue
-        if _RAIN.search(body):
+        pairs = [body[i:i + 2] for i in range(0, len(body), 2)]     # 'TSRA' → TS, RA
+        if pairs[:1] not in (["VC"], ["RE"]) and _RAIN.intersection(pairs):
             return 1
     return 0
 

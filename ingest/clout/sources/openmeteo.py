@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import math
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 
 from clout.config import MAX_LEAD_H, Location, Source
@@ -22,6 +24,8 @@ VARS = {
     "cloud_cover": ("tcc", 0.0, 100.0),
 }
 BACKFILL_VARS = ("temperature_2m", "precipitation")
+VALUE_FIELDS = ("t", "rh", "precip", "ws", "wd", "tcc")
+SAME_VALUE_TOL = 0.01       # nilai di DB disimpan 4 byte; perubahan terkecil dari Open-Meteo 0,1
 
 
 def _parse_time(text: str) -> datetime:
@@ -67,6 +71,62 @@ def estimate_issued(fetched_at: datetime) -> datetime:
     return base.replace(hour=base.hour - base.hour % 6, minute=0, second=0, microsecond=0)
 
 
+def _last_hour(issued_at: datetime, now: datetime) -> datetime:
+    """Jam berlaku terakhir (tidak termasuk) yang disimpan: 72 jam sejak model dijalankan.
+
+    Prakiraan yang macet tetap disimpan sedikit lebih jauh dari itu, mengikuti jam dinding. Dengan begitu isinya masih bisa
+    dicocokkan pada pengambilan berikutnya dan tidak pernah terbaca sebagai prakiraan baru, berapa lama pun macetnya.
+    Jam yang jaraknya sudah 72 jam atau lebih tidak dipakai gabungan (lihat dataset.load_forecast). Kelonggaran 6 jam
+    membuat model yang terbit sedikit terlambat tidak ikut kena.
+    """
+    return max(issued_at, estimate_issued(now) - timedelta(hours=6)) + timedelta(hours=MAX_LEAD_H)
+
+
+def _digest(points: list[FcPoint]) -> str:
+    return content_hash(json.dumps([[p.valid_at.isoformat(), p.t, p.rh, p.precip, p.ws, p.wd, p.tcc] for p in points]))
+
+
+def same_values(points: list[FcPoint], stored: dict[datetime, tuple]) -> bool:
+    """Apakah semua nilai pada jam berlaku yang sama persis sama dengan yang sudah tersimpan.
+
+    Biasanya puluhan jam yang dicocokkan; jam bersama yang sedikit hanya terjadi setelah pengambilan lama terhenti.
+    Itu tetap dipakai: pada pergantian run sungguhan hanya ±10% jam yang keenam variabelnya sama (arsip 22 Des 2026), dan
+    bila keliru waktu terbitnya hanya tertahan sampai run berikutnya. Tanpa jam bersama tidak ada yang bisa
+    disimpulkan (False).
+    """
+    shared = [(p, stored[p.valid_at]) for p in points if p.valid_at in stored]
+    if not shared:
+        return False
+    for p, old in shared:
+        for name, before in zip(VALUE_FIELDS, old, strict=True):
+            after = getattr(p, name)
+            if after is None or before is None:
+                if after is not before:
+                    return False
+            elif not math.isclose(after, before, rel_tol=0.0, abs_tol=SAME_VALUE_TOL):
+                return False
+    return True
+
+
+def settle_issue_time(run: FcRun, issued_at: datetime, issued_est: bool, stored: dict[datetime, tuple]) -> FcRun:
+    """Perbaiki waktu terbit yang hanya diperkirakan dengan membandingkannya dengan run terakhir yang tersimpan.
+
+    Isi yang identik berarti run yang sama, jadi waktu terbitnya tidak boleh ikut maju bersama jam dinding. Isi yang
+    berubah boleh memakai perkiraan, tetapi tidak lebih tua daripada run yang sudah tersimpan.
+    """
+    if not run.issued_est:
+        return run
+    if same_values(run.points, stored):
+        est = issued_est
+    elif run.issued_at < issued_at:
+        est = True
+    else:
+        return run
+    last = _last_hour(issued_at, run.fetched_at)
+    points = [p for p in run.points if issued_at <= p.valid_at < last]
+    return replace(run, issued_at=issued_at, issued_est=est, points=points, content_hash=_digest(points))
+
+
 def fetch_forecast(
     fetcher: Fetcher, locations: list[Location], models: list[Source], data_dir, now: datetime
 ) -> tuple[list[FcRun], dict[str, str]]:
@@ -103,11 +163,11 @@ def fetch_forecast(
             est = issued_at is None
             if issued_at is None:
                 issued_at = estimate_issued(now)
+            last = _last_hour(issued_at, now)
             cols = {field: (_series(hourly, var, m.code, len(models) == 1), lo, hi) for var, (field, lo, hi) in VARS.items()}
             points: list[FcPoint] = []
             for i, valid in enumerate(times):
-                lead = (valid - issued_at).total_seconds() / 3600
-                if lead < 0 or lead >= MAX_LEAD_H:
+                if not issued_at <= valid < last:
                     continue
                 vals = {f: (bounded(col[i], lo, hi) if i < len(col) else None) for f, (col, lo, hi) in cols.items()}
                 if vals["t"] is None and vals["precip"] is None:
@@ -116,8 +176,7 @@ def fetch_forecast(
             if not points:
                 errors[m.code] = "tidak ada data"
                 continue
-            digest = content_hash(json.dumps([[p.valid_at.isoformat(), p.t, p.rh, p.precip, p.ws, p.wd, p.tcc] for p in points]))
-            runs.append(FcRun(m.code, loc.code, issued_at, est, now, digest, points, raw_key))
+            runs.append(FcRun(m.code, loc.code, issued_at, est, now, _digest(points), points, raw_key))
     return runs, errors
 
 

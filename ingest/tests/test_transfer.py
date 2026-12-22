@@ -4,7 +4,8 @@ from datetime import UTC, date, datetime, timedelta
 import numpy as np
 from clout import blending
 from clout.dataset import Grid, Truth
-from clout.transfer import FULL, OWN, WEIGHTS, bootstrap, evaluate, render, summarise, verdict, walk_params
+from clout.stats import BETTER, TOO_FEW, WORSE
+from clout.transfer import FULL, OWN, WEIGHTS, evaluate, render, summarise, walk_params
 
 NAN = float("nan")
 DAYS = 50
@@ -49,10 +50,10 @@ def test_local_bias_correction_does_not_transfer_but_rain_weights_do():
     for target, source in (("timur", "barat"), ("barat", "timur")):
         own, lent, full = rows[(target, target, OWN)], rows[(target, source, WEIGHTS)], rows[(target, source, FULL)]
         assert own.n_days == lent.n_days == full.n_days == result.base[target][0] > 30, "ketiga cara dinilai pada hari yang sama"
-        assert verdict(own.cells[0]) == "lebih baik (signifikan)"
-        assert verdict(full.cells[0]) == "lebih buruk (signifikan)", "bias stasiun lain memperburuk suhu di sini"
-        assert lent.cells[0][0] < full.cells[0][0], "tanpa bias pinjaman, suhu tidak ikut rusak"
-        assert verdict(lent.cells[2]) == "lebih baik (signifikan)", "bobot hujan tetap berguna di stasiun lain"
+        assert own.cells[0].verdict == BETTER
+        assert full.cells[0].verdict == WORSE, "bias stasiun lain memperburuk suhu di sini"
+        assert lent.cells[0].mean < full.cells[0].mean, "tanpa bias pinjaman, suhu tidak ikut rusak"
+        assert lent.cells[2].verdict == BETTER, "bobot hujan tetap berguna di stasiun lain"
         assert lent.km == 150.0 and own.km == 0.0
 
 
@@ -62,18 +63,33 @@ def test_summary_counts_pairs_per_mode_and_metric():
     assert summary[(FULL, 0)]["worse"] == 2 and summary[(WEIGHTS, 2)]["better"] == 2
 
 
-def test_bootstrap_needs_enough_paired_days_and_brackets_the_mean():
-    rng = np.random.default_rng(0)
-    assert np.isnan(bootstrap(np.array([0.1, NAN, 0.2]), rng)[0])
-    mean, lo, hi = bootstrap(np.full(20, -0.5), rng)
-    assert mean == lo == hi == -0.5 and verdict((mean, lo, hi)) == "lebih baik (signifikan)"
-    assert verdict((0.01, -0.02, 0.03)) == "setara" and verdict((NAN, NAN, NAN)) == "data kurang"
+def test_all_ways_are_scored_on_the_same_cases():
+    # Model B kosong pada separuh jam. Bobot rata masih punya angka dari model A di jam itu, begitu juga semua cara lain.
+    data = {"timur": _site(+2.0, 1), "barat": _site(-2.0, 2)}
+    data["timur"][1].To[:, ::2] = NAN
+    distances = {("timur", "barat"): 150.0, ("barat", "timur"): 150.0}
+    rows = [r for r in evaluate(data, distances).rows if r.target == "timur"]
+    assert len({r.cells[0].n_days for r in rows}) == 1 and len({r.n_days for r in rows}) == 1
+
+
+def test_a_station_with_a_long_outage_does_not_shorten_the_other_pairs():
+    data = {"timur": _site(+2.0, 1), "barat": _site(-2.0, 2), "mati": _site(0.0, 3)}
+    off = data["mati"][1]
+    off.To[:], off.O3[:], off.Od[:] = NAN, NAN, NAN
+    distances = {(a, b): 150.0 for a in data for b in data if a != b}
+    rows = {(r.target, r.source, r.mode): r for r in evaluate(data, distances).rows}
+    alone = {(r.target, r.source, r.mode): r for r in _result().rows}
+    assert rows[("timur", "barat", WEIGHTS)].n_days == alone[("timur", "barat", WEIGHTS)].n_days
+    dead = rows[("timur", "mati", WEIGHTS)]
+    assert dead.n_days == 0 and all(c.verdict == TOO_FEW for c in dead.cells)
+    names = {"timur": "Timur", "barat": "Barat", "mati": "Mati"}
+    assert "| Mati | 150 | pinjam bobot + kalibrasi | – | – | – |" in render(evaluate(data, distances), names, datetime(2026, 12, 22, tzinfo=UTC))
 
 
 def test_report_has_method_table_summary_and_limits():
     names = {"timur": "Timur (stasiun TTTT)", "barat": "Barat (stasiun BBBB)"}
     report = render(_result(), names, datetime(2026, 12, 22, 12, 0, tzinfo=UTC))
-    assert report.startswith("# Uji transfer antarstasiun — 22 Des 2026 19:00 WIB\n")
+    assert report.startswith("# Uji transfer antarstasiun — 22 Des 2026 19.00 WIB\n")
     for heading in ("Metode:", "## Ringkasan", "## Hasil per pasangan", "### Tujuan: Timur (stasiun TTTT)", "## Batasan"):
         assert heading in report
     assert "| Barat (stasiun BBBB) | 150 | pinjam bobot + kalibrasi |" in report

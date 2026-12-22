@@ -1,6 +1,7 @@
 """Menulis rekaman kanonik ke Postgres. Semua operasi idempoten (aman diulang)."""
 from __future__ import annotations
 
+import json
 from datetime import datetime
 
 import psycopg
@@ -18,6 +19,26 @@ def _stage(cur: psycopg.Cursor, rows: list[tuple]) -> None:
         for row in rows:
             copy.write_row(row)
     cur.execute("SELECT clout_ensure_partitions(min(valid_at), max(valid_at)) FROM _fv")
+
+
+def last_run(conn: psycopg.Connection, ids: Ids, source: str, location: str, since: datetime) -> tuple[datetime, bool, dict] | None:
+    """Run terakhir satu sumber di satu lokasi: (waktu terbit, diperkirakan?, {waktu berlaku ≥ since: nilai})."""
+    sid, lid = ids.source[source], ids.location[location]
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT id, issued_at, issued_est FROM forecast_runs WHERE source_id = %s AND location_id = %s "
+            "ORDER BY fetched_at DESC LIMIT 1",
+            (sid, lid),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return None
+        cur.execute(
+            "SELECT valid_at, t, rh, precip, ws, wd, tcc FROM forecast_values "
+            "WHERE source_id = %s AND location_id = %s AND valid_at >= %s AND run_id = %s",
+            (sid, lid, since, row[0]),
+        )
+        return row[1], row[2], {valid_at: tuple(values) for valid_at, *values in cur.fetchall()}
 
 
 def save_run(conn: psycopg.Connection, ids: Ids, run: FcRun) -> str:
@@ -125,8 +146,6 @@ def mark_status(conn: psycopg.Connection, key: str, label: str, role: str, at: d
 
 
 def save_alerts(conn: psycopg.Connection, alerts: list) -> int:
-    import json
-
     with conn.cursor() as cur:
         for a in alerts:
             cur.execute(

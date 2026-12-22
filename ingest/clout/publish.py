@@ -10,6 +10,7 @@ import numpy as np
 import psycopg
 
 from clout.config import TZ_NAME, UTC_OFFSET_S
+from clout.freshness import ALERTS_KEY, ALERTS_LABEL, Screen, fetch_max_age, hours_ago
 
 SCHEMA_VERSION = 1
 UPDATE_INTERVAL_S = 3600
@@ -45,24 +46,35 @@ def ints(arr) -> list[int]:
     return [int(v) for v in np.asarray(arr).ravel()]
 
 
-def build_health(conn: psycopg.Connection, now: datetime, has_data: bool, labels: dict[str, str] | None = None) -> dict:
-    """Status tiap sumber data. `labels` (kunci sumber → nama tampil) menimpa label yang tersimpan saat ingest."""
-    labels = labels or {}
+def build_health(conn: psycopg.Connection, now: datetime, has_data: bool, labels: dict[str, str] | None = None,
+                 models: Screen | None = None) -> dict:
+    """Status tiap sumber data.
+
+    `labels` (kunci sumber → nama tampil) menimpa label yang tersimpan saat ingest; `models` = hasil pemeriksaan umur
+    prakiraan. Sebuah sumber hanya 'ok' bila pengambilan terakhirnya berhasil, belum lama, dan isinya tidak kedaluwarsa.
+    """
+    labels, old_runs = labels or {}, models.reasons if models else {}
     with conn.cursor() as cur:
         cur.execute(
             "SELECT source_key, label, role, last_attempt_at, last_success_at, last_error, consecutive_failures "
             "FROM source_status ORDER BY CASE role WHEN 'official' THEN 0 WHEN 'model' THEN 1 ELSE 2 END, source_key"
         )
         rows = cur.fetchall()
+    if all(row[0] != ALERTS_KEY for row in rows):
+        # Tanpa catatan sama sekali, klien tidak boleh menyimpulkan bahwa tidak ada peringatan.
+        rows.append((ALERTS_KEY, ALERTS_LABEL, "official", None, None, "belum pernah diambil", 1))
     sources, models_ok, n_models, bad = [], 0, 0, []
     for key, label, role, attempt, success, error, failures in rows:
         label = labels.get(key, label)
-        if failures == 0 and success is not None:
-            state = "ok"
-        elif success is not None and now - success <= STALE_AFTER:
-            state = "stale"
+        age = None if success is None else now - success
+        if failures == 0 and age is not None and age <= fetch_max_age(key, role):
+            state = "stale" if key in old_runs else "ok"
         else:
-            state = "error"
+            state = "stale" if age is not None and age <= STALE_AFTER else "error"
+            if failures == 0 and age is not None:
+                error = f"pengambilan terakhir yang berhasil {hours_ago(age)}"
+        if key in old_runs:                 # galat pengambilan tidak menutupi bahwa isinya sendiri sudah lama
+            error = f"{error}; {old_runs[key]}" if error else old_runs[key]
         if role == "model":
             n_models += 1
             models_ok += state == "ok"

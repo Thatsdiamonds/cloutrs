@@ -66,6 +66,39 @@ def test_calibration_with_no_data_stays_close_to_identity():
     assert bm.apply_calibration(np.array([0.3]), bm.IDENTITY_CAL)[0] == pytest.approx(0.3)
 
 
+def test_day_chance_stays_between_its_wettest_block_and_the_sum_of_its_blocks():
+    blocks = np.array([[0.1, 0.4], [0.1, 0.4], [0.1, 0.4], [NAN, 0.4], [NAN, NAN], [0.1, 0.4]])
+    out = blending.within_blocks(np.array([0.2, 0.45, 0.9, 0.9, 0.7, NAN]), blocks)
+    assert out[:5] == pytest.approx([0.4, 0.45, 0.5, 0.9, 0.7]) and np.isnan(out[5])
+
+
+def test_past_live_and_training_scores_use_the_same_bounded_chance():
+    # Model B selalu memberi 0,6 mm di satu blok: hujan per blok, kering per hari. Hujan memang turun tiap hari ketiga.
+    days = 40
+    grid, truth = _synthetic(days)
+    grid.P[1], grid.P[0] = 0.0, 0.0
+    grid.P[:2, :, 14:17] = 0.0
+    grid.P[:2, :, 15:18] = 0.2
+    truth.O3[:], truth.Od[:] = 0, 0
+    truth.O3[::3, 5], truth.Od[::3] = 1, 1
+    hind = blending.walk_forward(grid, truth, gap=1)
+    on = hind.trained
+    assert (hind.blend.pd[on] >= hind.blend.p3[on].max(axis=1) - 1e-12).all() and hind.blend.pd[on].max() > 0.2
+    params = blending.fit(grid, truth, slice(0, 30))
+    out = blending.apply(params, grid.T[:, :30], grid.P[:, :30], None)
+    assert params.hist_bsd == pytest.approx(float(np.mean((out.pd - truth.Od[:30]) ** 2)))
+
+
+def test_block_climatology_knows_the_time_of_day():
+    obs = np.zeros((30, 8))
+    obs[:15, 5] = 1
+    obs[3, 0] = NAN
+    rate = bm.block_climatology(obs)
+    flat = 15 / 239
+    assert rate[5] == pytest.approx((15 + 5 * flat) / 35) and rate[0] == pytest.approx(5 * flat / 34)
+    assert np.isnan(bm.block_climatology(np.full((3, 8), NAN))).all()
+
+
 def test_contingency_scores():
     c = bm.contingency(np.array([1, 1, 0, 0, NAN]), np.array([1, 0, 1, 0, 1]))
     assert c == {"n": 4, "csi": pytest.approx(1 / 3), "pod": 0.5, "far": 0.5, "acc": 0.5}
