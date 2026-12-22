@@ -45,7 +45,9 @@ def ints(arr) -> list[int]:
     return [int(v) for v in np.asarray(arr).ravel()]
 
 
-def build_health(conn: psycopg.Connection, now: datetime, has_data: bool) -> dict:
+def build_health(conn: psycopg.Connection, now: datetime, has_data: bool, labels: dict[str, str] | None = None) -> dict:
+    """Status tiap sumber data. `labels` (kunci sumber → nama tampil) menimpa label yang tersimpan saat ingest."""
+    labels = labels or {}
     with conn.cursor() as cur:
         cur.execute(
             "SELECT source_key, label, role, last_attempt_at, last_success_at, last_error, consecutive_failures "
@@ -54,6 +56,7 @@ def build_health(conn: psycopg.Connection, now: datetime, has_data: bool) -> dic
         rows = cur.fetchall()
     sources, models_ok, n_models, bad = [], 0, 0, []
     for key, label, role, attempt, success, error, failures in rows:
+        label = labels.get(key, label)
         if failures == 0 and success is not None:
             state = "ok"
         elif success is not None and now - success <= STALE_AFTER:
@@ -74,9 +77,9 @@ def build_health(conn: psycopg.Connection, now: datetime, has_data: bool) -> dic
     if not has_data:
         state, message = "empty", "Belum ada data prakiraan."
     elif n_models and models_ok < 2:
-        state, message = "stale", "Sumber prakiraan sedang tidak bisa diperbarui; menampilkan data terakhir."
+        state, message = "stale", "Model cuaca sedang tidak bisa diperbarui; menampilkan data terakhir."
     elif bad:
-        state, message = "degraded", "Sebagian sumber bermasalah: " + ", ".join(bad) + "."
+        state, message = "degraded", "Sebagian sumber data bermasalah: " + ", ".join(bad) + "."
     else:
         state, message = "ok", None
     return {"state": state, "message": message, "sources": sources}

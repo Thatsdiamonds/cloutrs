@@ -37,6 +37,17 @@ class Station:
     name: str
     lat: float
     lon: float
+    short: str | None = None    # nama pendek untuk label deret; bawaan = bagian pertama `name`
+    active: bool = True         # false = stasiun tidak lagi melapor; tidak dihitung untuk jangkauan observasi
+
+    @property
+    def short_name(self) -> str:
+        return self.short or self.name.split(",")[0].split(" (")[0]
+
+    @property
+    def status_label(self) -> str:
+        """Nama di daftar status sumber data: 'Stasiun Juanda (WARR)'."""
+        return f"Stasiun {self.short_name} ({self.icao})"
 
 
 @dataclass(frozen=True)
@@ -76,6 +87,8 @@ class Settings:
     default_location: str
     bbox: tuple[float, float, float, float]
     coverage_radius_km: float
+    observed_radius_km: float
+    derived_radius_km: float
     bmkg_url_template: str
     bmkg_min_interval_s: float
     stations: tuple[Station, ...] = field(default_factory=tuple)
@@ -116,6 +129,8 @@ def settings() -> Settings:
         default_location=cfg["default_location"],
         bbox=tuple(cfg["bbox"]),
         coverage_radius_km=float(cfg.get("map", {}).get("coverage_radius_km", 25)),
+        observed_radius_km=float(cfg.get("map", {}).get("observed_radius_km", 25)),
+        derived_radius_km=float(cfg.get("map", {}).get("derived_radius_km", 100)),
         bmkg_url_template=cfg["bmkg"]["url_template"],
         bmkg_min_interval_s=float(cfg["bmkg"].get("min_interval_s", 1.2)),
         stations=tuple(Station(**s) for s in cfg["stations"]),

@@ -9,6 +9,7 @@ import psycopg
 
 from clout import store
 from clout.config import Settings
+from clout.coverage import resolve_settings
 from clout.db import Ids, load_ids
 from clout.http import Fetcher, FetchError
 from clout.sources import bmkg, bmkg_alerts, metar, openmeteo
@@ -86,8 +87,9 @@ def ingest_bmkg(conn: psycopg.Connection, settings: Settings, ids: Ids, fetcher:
 
 
 def ingest_metar(conn: psycopg.Connection, settings: Settings, fetcher: Fetcher, now: datetime, days_back: int = 2) -> dict:
-    stations = sorted({loc.station for loc in settings.locations if loc.station})
+    stations = sorted({plan.station for plan in resolve_settings(settings).plans.values() if plan.station})
     known = {s.icao for s in settings.stations}
+    label = {s.icao: s.status_label for s in settings.stations}
     today = now.astimezone(UTC).date()
     try:
         obs = metar.fetch(fetcher, stations, today - timedelta(days=days_back), today, settings.data_dir, now)
@@ -96,7 +98,7 @@ def ingest_metar(conn: psycopg.Connection, settings: Settings, fetcher: Fetcher,
     except Exception as exc:  # noqa: BLE001
         conn.rollback()
         for s in stations:
-            store.mark_status(conn, f"metar:{s}", f"METAR {s}", "observation", now, _err(exc))
+            store.mark_status(conn, f"metar:{s}", label[s], "observation", now, _err(exc))
         conn.commit()
         log.warning("METAR gagal: %s", exc)
         return {"ok": False, "error": _err(exc)}
@@ -111,7 +113,7 @@ def ingest_metar(conn: psycopg.Connection, settings: Settings, fetcher: Fetcher,
         err = None if last and last >= fresh_after else "tidak ada laporan dalam 3 jam terakhir"
         if err:
             quiet[s] = err
-        store.mark_status(conn, f"metar:{s}", f"METAR {s}", "observation", now, err)
+        store.mark_status(conn, f"metar:{s}", label[s], "observation", now, err)
     conn.commit()
     return {"ok": not quiet, "rows": n, "errors": quiet}
 
@@ -168,7 +170,8 @@ def run_backfill(conn: psycopg.Connection, settings: Settings, days: int = 75, n
                 out["errors"][f"prakiraan:{loc.code}"] = _err(exc)
                 log.warning("backfill prakiraan %s gagal: %s", loc.code, exc)
         known = {s.icao for s in settings.stations}
-        for icao in sorted({loc.station for loc in targets if loc.station}):
+        plans = resolve_settings(settings).plans
+        for icao in sorted({plans[loc.code].station for loc in targets if plans[loc.code].station}):
             try:
                 obs = metar.fetch(fetcher, [icao], start - timedelta(days=1), today, settings.data_dir, now)
                 out["obs_rows"] += store.save_obs(conn, known, obs)

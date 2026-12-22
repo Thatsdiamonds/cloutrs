@@ -52,7 +52,7 @@ interface Health {
 
 interface SourceHealth {
   id: string;                 // 'bmkg', 'icon_global', 'metar:WARR', ...
-  label: string;
+  label: string;              // siap tampil: 'ICON', 'BMKG', 'Stasiun Juanda (WARR)'
   role: 'official' | 'model' | 'observation';
   state: 'ok' | 'stale' | 'error' | 'disabled';
   last_success_at: number | null;
@@ -118,7 +118,12 @@ Pemilihan rentang waktu, variabel, dan model dilakukan **di klien** terhadap pay
 interface LocationsData {
   default_location_id: string;
   bbox: [number, number, number, number];   // [barat, selatan, timur, utara]
-  coverage_radius_km: number;               // ketukan lebih jauh dari ini ke titik terdekat = 'di luar cakupan'
+  coverage_radius_km: number;               // klik lebih jauh dari ini ke lokasi terdekat = 'di luar cakupan'
+  observed_radius_km: number;               // jarak ke stasiun terdekat ≤ ini → area 'observed'
+  derived_radius_km: number;                // ≤ ini → 'derived'; lebih jauh → 'none'
+  // Stasiun observasi aktif yang dipakai sebagai pembanding. Stasiun tanpa lokasi yang bisa diverifikasi
+  // terhadapnya tidak ikut, supaya tidak ada area 'derived' yang sebenarnya tidak punya sumber.
+  stations: Array<{ icao: string; name: string; lat: number; lon: number }>;
   locations: Location[];
 }
 interface Location {
@@ -127,12 +132,42 @@ interface Location {
   region: string;             // 'Jawa Timur'
   lat: number;
   lon: number;
-  adm4: string | null;        // kode wilayah BMKG; null = BMKG tidak diambil untuk titik ini
+  adm4: string | null;        // kode wilayah BMKG; null = BMKG tidak diambil untuk lokasi ini
+  // Stasiun yang observasinya mewakili lokasi ini; terisi hanya bila coverage 'observed' (sama dengan nearest_station).
   station: { icao: string; name: string; lat: number; lon: number; distance_km: number } | null;
-  verified: boolean;          // punya stasiun observasi sendiri
-  weights_from: string | null;// id lokasi sumber bobot pinjaman bila !verified
+  verified: boolean;          // true tepat bila coverage 'observed'
+  // id lokasi teramati yang bobot dan kalibrasinya dipinjam. Hanya terisi bila coverage 'derived'; null juga
+  // pada kasus khusus 'derived' yang disetel langsung terhadap stasiun terdekat (lihat di bawah).
+  weights_from: string | null;
+  coverage: Coverage;         // jangkauan observasi di lokasi ini, lihat di bawah
+  // Stasiun aktif terdekat dan jaraknya, untuk semua tingkat. null hanya bila tidak ada stasiun sama sekali.
+  nearest_station: { icao: string; name: string; distance_km: number } | null;
 }
+type Coverage = 'observed' | 'derived' | 'none';
 ```
+
+**Jangkauan observasi (`coverage`).** Ditentukan hanya dari jarak lokasi ke stasiun observasi aktif terdekat:
+
+| Nilai | Syarat | Sebutan di layar | Arti bagi isi payload |
+|---|---|---|---|
+| `observed` | ≤ `observed_radius_km` | Teramati stasiun | Observasi stasiun mewakili lokasi ini. Bias, bobot, dan kalibrasi berasal dari verifikasi setempat (`weights.basis: 'verified'`). `observed_now`, deret `obs`, `history`, dan `skill.by_var` hanya ada di tingkat ini. |
+| `derived` | ≤ `derived_radius_km` | Diturunkan dari stasiun terdekat | Tidak ada observasi di lokasi ini. Bobot dan kalibrasi dipinjam dari lokasi teramati milik stasiun terdekat (`weights_from`), tanpa koreksi bias (`'borrowed'`). `scores` menampilkan skor lokasi sumber dengan `basis: 'borrowed'`; `history` kosong. |
+| `none` | lebih jauh | Verifikasi tidak tersedia | Gabungan berupa rata-rata sederhana (`'equal'`). Keyakinan tidak dinyatakan sama sekali: `confidence_label` **dan** `confidence` bernilai `null` di `summary`, di tiap baris `daily`, dan di seluruh deret `confidence` (`hourly`, `blocks_3h`, titik peta). `scores.basis` bernilai `'none'`, dan `summary.text` menyebut terus terang bahwa verifikasi tidak tersedia dan angkanya rata-rata sederhana N model cuaca. |
+
+Klien menggambar area yang sama di peta dari `stations` dan kedua radius, dan wajib menyebut `none` apa adanya
+("verifikasi tidak tersedia"), bukan menyamarkannya sebagai prakiraan terverifikasi. Dasar pemisahan ini ada di
+laporan uji transfer antarstasiun di `notebooks/`.
+
+Isian `station` dan `weights_from` di konfigurasi hanya petunjuk; jarak selalu menang:
+
+- Lokasi dalam `observed_radius_km` dari sebuah stasiun diverifikasi terhadap stasiun terdekat itu, apa pun isiannya.
+- `weights_from` dipakai hanya bila lokasi itu teramati oleh stasiun terdekat; kalau tidak, dipakai lokasi teramati
+  yang paling dekat dengan stasiun tersebut.
+- Lokasi yang menunjuk stasiun lebih jauh dari `observed_radius_km` berstatus `derived`. Bila stasiun itu tidak
+  punya lokasi teramati, prakiraan lokasi tersebut disetel langsung terhadap stasiun jauh itu, tetap tanpa koreksi
+  bias: `weights.basis: 'borrowed'`, `station: null`, `weights_from: null`, dan `nearest_station` menyebut stasiunnya.
+- `weights.basis: 'equal'` juga bisa muncul di luar tingkat `none`, yaitu selama data verifikasi belum cukup.
+  Label keyakinan tetap dikirim pada keadaan itu; `summary.text` menyebut bahwa angkanya rata-rata sederhana.
 
 ### 3.2 `map`
 
@@ -150,16 +185,29 @@ interface MapPoint {
   name: string;
   lat: number;
   lon: number;
-  verified: boolean;
-  skill: { t_mae: N; rain_bss: N; label: 'baik' | 'sedang' | 'lemah' | null };  // skor blend 30 hari, untuk warna titik
+  verified: boolean;                     // true tepat bila coverage 'observed'
+  coverage: Coverage;
+  skill: {                               // rekam jejak gabungan 30 hari; heuristik, bukan jaminan ketepatan
+    t_mae: N; rain_bss: N;               // MAE suhu (°C); skill Brier hujan harian terhadap klimatologi
+    label: 'baik' | 'sedang' | 'lemah' | null;          // gabungan lama; klien memakai by_var
+    by_var: {                             // objek selalu ada; isinya null bila coverage bukan 'observed' atau skor belum ada
+      t: 'baik' | 'sedang' | 'lemah' | null;
+      rain: 'baik' | 'sedang' | 'lemah' | 'setara' | null;  // 'setara' = tidak lebih baik dari klimatologi (rain_bss ≤ 0)
+    };                                    // angin, kelembapan, awan tidak diverifikasi: tidak punya label
+  };
   rain_prob: N[];
   precip: N[];
   t: N[];
   ws: N[];
   wd: N[];
-  confidence: N[];
+  confidence: N[];                       // seluruhnya null bila coverage 'none'
 }
 ```
+
+Ambang `by_var` (sementara, belum divalidasi): suhu `baik` bila `t_mae` ≤ 1,0 °C, `lemah` bila > 1,5 °C, selain itu
+`sedang`. Hujan memakai Brier hujan harian: `baik` ≤ 0,15, `lemah` > 0,25, selain itu `sedang`; tetapi bila
+`rain_bss` ≤ 0 (atau klimatologi sudah sempurna sehingga `rain_bss` bernilai `null`), labelnya selalu `setara`, tidak
+pernah `baik`. Di luar tingkat `observed` semua isi `skill` bernilai `null`.
 
 ### 3.3 `forecast`
 
@@ -168,10 +216,15 @@ type ConfidenceLabel = 'tinggi' | 'sedang' | 'rendah';
 
 interface ForecastData {
   location: Location;
+  observed_now: {                         // laporan stasiun terakhir (≤ 3 jam); null bila coverage bukan 'observed' atau laporan terlalu lama
+    at: number; station: string;          // waktu laporan (epoch detik); ICAO, sama dengan location.station.icao
+    t: N; rh: N; ws: N; wd: N;
+    rain: 0 | 1 | null;                   // 1 = stasiun melaporkan hujan, gerimis, atau badai petir saat itu
+  } | null;
   summary: {
-    text: string;                         // satu kalimat kesimpulan
-    confidence: N;
-    confidence_label: ConfidenceLabel | null;
+    text: string;                         // kesimpulan siap tampil; tidak memuat label keyakinan (lihat di bawah)
+    confidence: N;                        // null bila coverage 'none'
+    confidence_label: ConfidenceLabel | null;   // null bila coverage 'none'
     confidence_status: 'experimental' | 'validated';   // 'experimental' → UI wajib menandai label keyakinan
     period_from: number;
     period_to: number;
@@ -201,9 +254,9 @@ interface ForecastData {
     t_min: N; t_max: N;
     precip: N;
     rain_prob: N;                         // peluang >= 1 mm dalam sehari
-    confidence: N;
+    confidence: N;                        // null bila coverage 'none'
     confidence_label: ConfidenceLabel | null;
-    text: string;
+    text: string;                         // frasa tanpa angka ('Sangat mungkin hujan.'); angkanya ada di field lain
   }>;
   weights: {
     basis: 'verified' | 'borrowed' | 'equal';   // 'equal' = belum ada verifikasi, bobot rata
@@ -214,6 +267,37 @@ interface ForecastData {
   };
 }
 ```
+
+**Teks buatan server.** Semua teks siap tampil memakai format id-ID: koma desimal, pembulatan setengah ke atas, jam
+`18.00`, tanggal `Sel, 22 Des`. Klien tidak perlu mengolahnya lagi.
+
+`summary.text` berbentuk: "Hari ini di Keputih hampir pasti hujan (96%), paling mungkin pukul 18.00–21.00 WIB; suhu
+25–32 °C. 6 dari 6 model memprakirakan hujan (≥ 1 mm)." Kalimat ini hanya memuat fakta yang bisa dihitung. Label
+keyakinan tidak ikut karena berasal dari rumus lain dan masih eksperimental; klien menampilkannya terpisah dari
+`confidence_label` dengan tanda eksperimental. Bila `weights.basis` bernilai `'equal'`, kalimat ditutup dengan
+keterangan bahwa angkanya rata-rata sederhana N model cuaca (dan, pada coverage `none`, bahwa verifikasi tidak
+tersedia di lokasi itu).
+
+Frasa peluang hujan **harian** mengikuti persen yang sudah dibulatkan:
+
+| Persen | Frasa | Benar-benar hujan (di luar sampel) |
+|---|---|---|
+| ≥ 95 | hampir pasti hujan | 93% dari 30 hari |
+| 80–94 | sangat mungkin hujan | 85% dari 96 hari |
+| 60–79 | kemungkinan besar hujan | 79% dari 56 hari |
+| 20–59 | bisa hujan, bisa tidak | 50% dari 32 hari |
+| 5–19 | lebih mungkin tidak hujan | 32% dari 22 hari |
+| < 5 | sangat mungkin tidak hujan | 6% dari 16 hari |
+
+Skalanya sengaja tidak simetris karena peluang harian yang rendah terbukti meremehkan hujan (4 stasiun, 63 hari uji,
+prakiraan sehari sebelumnya; sampel di kelompok bawah masih kecil). Bila `weights.basis` bukan `'verified'`, frasa
+terkuat di kedua ujung tidak dipakai: paling jauh "sangat mungkin hujan" dan "lebih mungkin tidak hujan".
+
+Skala ini **tidak berlaku untuk blok 3 jam**. Peluang per blok di atas 40% hanya terjadi sekitar 40% dari waktu, jadi
+klien menampilkan angkanya saja, atau paling jauh "mungkin hujan"; jangan "kemungkinan besar" untuk jam tertentu.
+
+`daily[].text` yang tidak punya peluang menyebut sebabnya, misalnya "Peluang hujan belum tersedia: prakiraan untuk
+hari itu baru sampai pukul 12.00 WIB."
 
 ### 3.4 `compare`
 
@@ -238,7 +322,7 @@ interface CompareData {
 type SeriesRole = 'model' | 'official' | 'blend' | 'observation';
 interface CompareSeries {
   id: string;                             // 'icon_global' | 'bmkg' | 'blend' | 'obs'
-  label: string;
+  label: string;                          // 'ICON', 'BMKG', 'Gabungan Clout', 'Stasiun Juanda'
   role: SeriesRole;
   issued_at: number | null;
   in_blend: boolean;
@@ -249,6 +333,7 @@ interface CompareSeries {
 
 BMKG hanya terisi tiap 3 jam (sisanya `null`), observasi hanya di masa lalu, model terisi tiap jam.
 Observasi membawa `t`, `rh`, `ws`, `wd`, dan `rain`; `precip` dan `tcc`-nya selalu `null`.
+Deret `obs` hanya ada bila coverage `observed`: bacaan stasiun yang jauh tidak dipinjam untuk lokasi lain.
 
 Tampilan perbandingan berbentuk **timeline**: satu sumbu waktu bersama, tiap properti (suhu, hujan, peluang hujan,
 kelembapan, angin, arah angin, tutupan awan) menjadi satu lajur, semua lajur ditumpuk dalam satu kolom.
@@ -258,19 +343,19 @@ kelembapan, angin, arah angin, tutupan awan) menjadi satu lajur, semua lajur dit
 ```ts
 interface ScoresData {
   location_id: string;
-  station: string | null;
-  basis: 'verified' | 'borrowed' | 'none';
+  station: string | null;                 // ICAO pembanding; terisi hanya bila coverage 'observed'
+  basis: 'verified' | 'borrowed' | 'none';// 'borrowed' = skor milik lokasi sumber; 'none' = tidak ada skor (buckets kosong)
   window_days: number;
   window_from: string | null;             // date; null bila basis 'none'
   window_to: string | null;
   rain_base_rate: N;                      // porsi hari hujan dalam jendela
   buckets: Array<{
     lead: 'd0' | 'd1' | 'd2';
-    label: string;                        // '0–24 jam' dst.
+    label: string;                        // 'Beberapa jam sebelumnya' | 'Sehari sebelumnya' | 'Dua hari sebelumnya'
     n_days: number;
     rows: ScoreRow[];                     // sudah diurutkan, terbaik dulu
   }>;
-  notes: string[];
+  notes: string[];                        // kalimat siap tampil; yang pertama menjelaskan asal skor bila bukan milik lokasi ini
 }
 interface ScoreRow {
   id: string; label: string;
@@ -288,14 +373,14 @@ interface ScoreRow {
 
 ### 3.6 `history`
 
-Blend dibanding kejadian sebenarnya. Hari lampau dihitung *walk-forward*: bobot untuk hari D hanya memakai data
-sebelum D.
+Gabungan dibanding kejadian sebenarnya. Hari lampau dihitung *walk-forward*: bobot untuk hari D hanya memakai data
+sebelum D. Hanya terisi bila coverage `observed`; selain itu `days` kosong dan `note` menjelaskan sebabnya.
 
 ```ts
 interface HistoryData {
   location_id: string;
   lead: 'd1';
-  note: string;
+  note: string;                           // kalimat siap tampil
   totals: {
     n_days: number;
     t_mae_blend: N;
@@ -351,8 +436,8 @@ interface InsightsData {
     id: number;
     location_id: string;
     created_at: number;
-    period: string;
-    summary: string;
+    period: string;                       // date (hari lokal WIB) yang dibahas
+    summary: string;                      // untuk catatan otomatis: salinan summary.text saat itu
     model_ai: string | null;              // null = kesimpulan otomatis berbasis aturan
   }>;
 }

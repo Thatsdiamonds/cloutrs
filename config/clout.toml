@@ -4,13 +4,24 @@ default_location = "keputih"
 bbox = [108.5, -8.9, 114.7, -5.8]        # [barat, selatan, timur, utara] Jateng–DIY–Jatim
 
 [map]
-# Ketukan di peta memilih titik terdekat. Lebih jauh dari batas ini, tampilan menandainya "di luar cakupan".
+# Klik di peta memilih lokasi terdekat. Lebih jauh dari batas ini, tampilan menandainya "di luar cakupan".
 coverage_radius_km = 25
+# Jangkauan observasi, diukur dari stasiun aktif terdekat:
+#   <= observed_radius_km : teramati stasiun (bias, bobot, dan kalibrasi dari verifikasi setempat)
+#   <= derived_radius_km  : diturunkan dari stasiun terdekat (bobot dan kalibrasi pinjaman, tanpa koreksi bias)
+#   lebih jauh            : verifikasi tidak tersedia (rata-rata sederhana, tanpa label keyakinan)
+# Dasar pemisahannya: laporan uji transfer antarstasiun di notebooks/.
+observed_radius_km = 25
+derived_radius_km = 100
 
 [bmkg]
 # {adm4} diganti kode wilayah tingkat kelurahan
 url_template = "https://www.bmkg.go.id/publik/cuaca/{adm4}"
 min_interval_s = 1.2                      # batas BMKG: 60 permintaan/menit/IP
+
+# --- Stasiun observasi --------------------------------------------------------
+# short  : nama pendek untuk label deret (bawaan: bagian pertama name)
+# active : false bila stasiun berhenti melapor; stasiun nonaktif tidak dihitung untuk jangkauan observasi
 
 [[stations]]
 icao = "WARR"
@@ -27,6 +38,7 @@ lon = 110.3739
 [[stations]]
 icao = "WAHI"
 name = "Yogyakarta International (YIA), Kulon Progo"
+short = "YIA"
 lat = -7.9040
 lon = 110.0600
 
@@ -37,9 +49,11 @@ lat = -8.3105
 lon = 114.3400
 
 # --- Lokasi -----------------------------------------------------------------
-# station      : stasiun METAR untuk verifikasi (kosong = belum terverifikasi)
-# weights_from : lokasi yang bobotnya dipinjam bila tidak punya stasiun
-# adm4         : kode BMKG; kosong = prakiraan BMKG tidak diambil untuk titik ini
+# station      : stasiun METAR pembanding. Lokasi hanya dianggap teramati bila stasiun aktif terdekatnya
+#                berada dalam observed_radius_km; jarak selalu menang atas isian ini.
+# weights_from : lokasi teramati yang bobotnya dipinjam. Hanya dipakai bila lokasi itu diverifikasi terhadap
+#                stasiun terdekat; kalau tidak, dipakai lokasi teramati milik stasiun terdekat.
+# adm4         : kode BMKG; kosong = prakiraan BMKG tidak diambil untuk lokasi ini
 
 [[locations]]
 code = "keputih"
@@ -111,7 +125,7 @@ region = "Jawa Tengah"
 adm4 = "33.17.10.2026"          # Sawahan, Rembang (dicek ke API BMKG 22 Des 2026)
 lat = -6.7083
 lon = 111.3417
-weights_from = "semarang"       # stasiun terdekat ±111 km; tidak ada observasi di Rembang
+# Stasiun terdekat (Semarang) ±111 km, di luar derived_radius_km: verifikasi tidak tersedia di Rembang.
 
 [[locations]]
 code = "juwana"
@@ -190,7 +204,7 @@ tier = "none"
 [[sources]]
 code = "blend"
 provider = "clout"
-label = "Blend Clout"
+label = "Gabungan Clout"
 role = "blend"
 tier = "none"
 

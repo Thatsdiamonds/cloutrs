@@ -91,6 +91,17 @@ def cmd_backtest(args) -> int:
     return 0
 
 
+def cmd_transfer(args) -> int:
+    from clout.transfer import run_transfer
+
+    cfg = settings()
+    with connect(cfg) as conn:
+        report = run_transfer(conn, cfg, write=not args.no_write)
+    sys.stdout.reconfigure(encoding="utf-8")
+    print(report)
+    return 0
+
+
 def cmd_serve(args) -> int:
     import uvicorn
 
@@ -119,6 +130,9 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("backtest", help="uji blend vs model tunggal di luar sampel")
     p.add_argument("--no-write", action="store_true")
     p.set_defaults(fn=cmd_backtest)
+    p = sub.add_parser("transfer", help="uji parameter satu stasiun di stasiun lain (dasar jangkauan observasi)")
+    p.add_argument("--no-write", action="store_true")
+    p.set_defaults(fn=cmd_transfer)
     sub.add_parser("serve", help="jalankan API").set_defaults(fn=cmd_serve)
     args = parser.parse_args(argv)
     logging.basicConfig(
