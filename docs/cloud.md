@@ -18,8 +18,16 @@ Semua diisi di *Settings → Secrets and variables → Actions*: nilai rahasia s
 ## Urutan
 
 1. Buat database, salin connection string-nya.
-2. Dari mesin lokal, isi database dengan riwayat supaya verifikasi langsung punya data: setel `DATABASE_URL` ke
-   database itu, lalu jalankan `python -m clout migrate` dan `python -m clout backfill`.
+2. Dari mesin lokal, isi database dengan riwayat supaya verifikasi langsung punya data. Variabel lingkungan
+   mengalahkan isi `.env`, jadi cukup setel `DATABASE_URL` di terminal itu saja; `.env` tetap menunjuk ke
+   database lokal:
+
+   ```powershell
+   $env:DATABASE_URL = "<connection string>"
+   .venv\Scripts\python -m clout migrate
+   .venv\Scripts\python -m clout backfill
+   .venv\Scripts\python -m clout run
+   ```
 3. Isi secret `DATABASE_URL`, setel `INGEST_ENABLED` ke `true`, lalu jalankan workflow `ingest` sekali secara manual
    (*Run workflow*).
 4. Periksa log langkah "Satu siklus": semua sumber harus `ok`.
