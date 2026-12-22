@@ -2,7 +2,7 @@
 
 Clout mengambil prakiraan cuaca dari BMKG dan enam model global, mengecek akurasi tiap sumber terhadap observasi
 METAR, lalu menggabungkannya menjadi satu prakiraan berbobot beserta tingkat keyakinan. Cakupan v1: Jawa Timur,
-Jawa Tengah, dan DI Yogyakarta, dengan titik utama Keputih, Surabaya.
+Jawa Tengah, dan DI Yogyakarta, dengan lokasi utama Keputih, Surabaya.
 
 > **Status: eksperimental.** Blend sudah diuji di luar sampel (lihat [Validasi](#validasi)), tetapi label
 > keyakinannya belum terbukti membedakan hari yang mudah dan sulit diprakirakan. Bukan pengganti prakiraan
@@ -18,7 +18,7 @@ Jawa Tengah, dan DI Yogyakarta, dengan titik utama Keputih, Surabaya.
 | `db/migrations/` | Skema Postgres |
 | `config/clout.toml` | Daftar lokasi, stasiun, dan sumber |
 | `docs/api-contract.md` | Bentuk tunggal semua payload; sumber kebenaran untuk backend dan frontend |
-| `notebooks/` | Laporan backtest |
+| `notebooks/` | Laporan backtest dan uji transfer antarstasiun |
 | `docs/cloud.md` | Menjalankan siklus data terjadwal di GitHub Actions |
 | `data/` | Arsip run mentah dan salinan payload (tidak ikut git) |
 
@@ -38,7 +38,8 @@ python -m venv .venv
 .venv\Scripts\python -m clout serve        # API di http://127.0.0.1:8787
 ```
 
-Frontend: lihat `web/README.md`.
+Frontend: `cd web`, `npm install`, lalu `npm run dev`. Rinciannya, termasuk mode simulasi tanpa backend, ada di
+[`web/README.md`](web/README.md).
 
 Perintah lain:
 
@@ -47,6 +48,7 @@ Perintah lain:
 | `python -m clout ingest` | Ambil data sekali tanpa membangun payload |
 | `python -m clout build` | Bangun ulang payload dari data yang ada |
 | `python -m clout backtest` | Uji blend terhadap model tunggal di luar sampel, tulis ke `notebooks/` |
+| `python -m clout transfer` | Uji parameter satu stasiun di stasiun lain, tulis ke `notebooks/` |
 | `python -m pytest ingest` | Uji otomatis backend |
 | `ruff check ingest api --config ingest/pyproject.toml` | Lint backend |
 
@@ -61,14 +63,54 @@ Perintah lain:
 5. **Terbitkan**: payload jadi ditulis ke Postgres dan ke disk. API hanya menyajikannya, dan tetap melayani dari
    disk bila database mati.
 
+## Tampilan
+
+- **Peta dan pemutar waktu**: peluang hujan per blok 3 jam, suhu, atau angin di tiap lokasi, bisa diputar jam demi jam.
+- **Kartu kesimpulan**: apakah hujan, kapan, seberapa banyak, seberapa yakin, dan apa kata BMKG. Peringatan dini BMKG yang
+  mencakup lokasi itu tampil paling atas.
+- **Perbandingan**: semua model, BMKG, dan catatan stasiun pada satu sumbu waktu, disusul papan skor. Dimuat setelah sebuah
+  lokasi dipilih.
+- **Riwayat**: hasil uji harian Gabungan Clout terhadap stasiun, termasuk status validasi label keyakinan.
+
+Peta dan waktu bisa dikendalikan penuh dari papan ketik: tahan tombol panah untuk menggeser, `+` dan `-` untuk
+memperbesar atau memperkecil, `Alt` untuk gerak halus, `Spasi` untuk memutar waktu. Tekan `?` untuk
+[daftar lengkapnya](web/README.md#pintasan-papan-ketik).
+
 ## Lokasi
 
-Sembilan titik di `config/clout.toml`. Keputih (Surabaya), Semarang, Kulon Progo, dan Banyuwangi punya stasiun
-METAR aktif, jadi bobotnya berasal dari verifikasi setempat. Malang, Solo, Pati, Juwana, dan Rembang tidak punya
-observasi; titik-titik itu ditandai belum terverifikasi dan meminjam bobot dari stasiun terdekat.
+Sembilan lokasi di `config/clout.toml`. Prakiraan hanya dihitung di lokasi-lokasi itu. Klik di peta memilih lokasi
+terdekat dan menampilkan jaraknya; lebih jauh dari `coverage_radius_km` (bawaan 25 km) ditandai di luar cakupan.
 
-Data hanya ada di titik-titik itu. Ketukan di peta memilih titik terdekat dan menampilkan jaraknya; lebih jauh
-dari `coverage_radius_km` (bawaan 25 km) ditandai di luar cakupan.
+Hanya empat stasiun METAR di wilayah ini yang masih melapor: Juanda (Surabaya), Ahmad Yani (Semarang), YIA
+(Kulon Progo), dan Banyuwangi. Seberapa jauh tiap lokasi dari stasiun terdekat menentukan apa yang boleh diklaim
+tentang prakiraannya.
+
+## Jangkauan observasi
+
+Peta menampilkan ketiga tingkat ini sebagai lapisan yang bisa dimatikan lewat legenda.
+
+Tiap lokasi masuk salah satu dari tiga tingkat, hanya berdasarkan jarak ke stasiun aktif terdekat. Kedua batas ada
+di `config/clout.toml` (`[map]`).
+
+| Tingkat | Jarak ke stasiun | Yang dilakukan | Lokasi saat ini |
+|---|---|---|---|
+| **Teramati stasiun** | ≤ 25 km (`observed_radius_km`) | Koreksi bias, bobot, dan kalibrasi dari verifikasi terhadap stasiun itu. Skor dan riwayat ketepatan tersedia. | Keputih, Semarang, Kulon Progo, Banyuwangi |
+| **Diturunkan dari stasiun terdekat** | ≤ 100 km (`derived_radius_km`) | Bobot dan kalibrasi dipinjam dari lokasi teramati milik stasiun itu, tanpa koreksi bias. Ketepatan di lokasi itu sendiri tidak pernah diukur. | Malang, Solo, Pati, Juwana |
+| **Verifikasi tidak tersedia** | lebih jauh | Rata-rata sederhana semua model. Tidak ada label keyakinan dan tidak ada skor; tampilan menyebutnya apa adanya. | Rembang (111 km dari Semarang) |
+
+Dasarnya adalah uji transfer antarstasiun (`python -m clout transfer`, laporan terakhir:
+[`notebooks/transfer-20261222.md`](notebooks/transfer-20261222.md)): parameter disetel di satu stasiun, diterapkan
+di stasiun lain, lalu dibandingkan dengan rata-rata sederhana pada hari yang sama.
+
+- Bobot dan kalibrasi hujan per 3 jam tetap berguna di stasiun lain: lebih baik daripada rata-rata sederhana di
+  10 dari 12 pasangan, tidak pernah lebih buruk.
+- Hujan harian setara dengan rata-rata sederhana di sebagian besar pasangan.
+- Perbaikan suhu tidak ikut berpindah, karena berasal dari koreksi bias setempat. Itu sebabnya lokasi turunan tidak
+  memakai koreksi bias.
+
+Batasannya: keempat stasiun adalah bandara dataran rendah dekat pantai, jadi dataran tinggi (Malang) dan pedalaman
+belum teruji; jarak antarstasiun terpendek 109 km, jadi transfer pada jarak yang lebih pendek belum pernah diukur
+langsung; dan radius 25 km untuk "teramati" adalah ketetapan, bukan hasil uji.
 
 ## Validasi
 
@@ -78,9 +120,14 @@ stasiun, dibanding model tunggal terbaik yang dipilih setelah melihat hasil):
 
 - **Suhu**: galat blend lebih kecil secara signifikan di tiga dari empat stasiun.
 - **Hujan per 3 jam**: skor Brier lebih baik di keempat stasiun. Blend berupa peluang sedangkan model tunggal
-  ya/tidak, jadi perbandingan ini menguntungkan blend.
+  ya/tidak, jadi perbandingan ini menguntungkan blend. Dibanding klimatologi (seberapa sering biasanya hujan),
+  keunggulannya baru terbukti di Semarang; di tiga stasiun lain setara.
 - **Hujan harian**: setara dengan model tunggal terbaik.
-- **Label keyakinan**: belum tervalidasi; ditampilkan dengan tanda eksperimental.
+- **Label keyakinan**: belum tervalidasi; ditampilkan dengan tanda eksperimental, dan tidak ditampilkan sama sekali
+  di lokasi tanpa verifikasi.
+
+Angka di atas hanya berlaku di lokasi yang teramati stasiun. Untuk lokasi lain lihat
+[Jangkauan observasi](#jangkauan-observasi).
 
 ## Sumber data
 
